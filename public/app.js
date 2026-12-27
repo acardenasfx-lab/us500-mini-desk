@@ -181,7 +181,7 @@ function renderActivePosition(pos) {
     box.className = 'pos-empty';
     box.innerHTML = `
       <p>Sin posición abierta en este momento.</p>
-      <small>TD Master v2.1 busca nuevas entradas únicamente en la ventana <strong>09:30–12:30 ET</strong> (Setup 1 Base/Apertura + Setup 3 Reversión a SMA 40) y cierra todo a las <strong>16:00 ET</strong>.</small>
+      <small>TD Master v2.1 busca nuevas entradas únicamente en la ventana <strong>09:30–11:30 ET</strong> (Setup 1 Base/Apertura con minRr 0.50 + Setup 3 Reversión a SMA 40) y cierra todo a las <strong>16:00 ET</strong>.</small>
     `;
     return;
   }
@@ -280,8 +280,8 @@ function renderHeadQuant(report) {
   }
 
   $('quantKpis').innerHTML = `
-    <div class="q-kpi"><span>Win Rate (Ref 57.8%)</span><strong class="mono">${fmtNum(s.winRatePct, 1)}%</strong></div>
-    <div class="q-kpi"><span>Profit Factor (Ref 1.56)</span><strong class="mono ${s.profitFactor >= 1.3 ? 'pos-green' : ''}">${fmtNum(s.profitFactor, 2)}</strong></div>
+    <div class="q-kpi"><span>Win Rate (Ref 52.5%)</span><strong class="mono">${fmtNum(s.winRatePct, 1)}%</strong></div>
+    <div class="q-kpi"><span>Profit Factor (Ref 1.40)</span><strong class="mono ${s.profitFactor >= 1.3 ? 'pos-green' : ''}">${fmtNum(s.profitFactor, 2)}</strong></div>
     <div class="q-kpi"><span>Neto USD / Pts</span><strong class="mono ${s.netUsd >= 0 ? 'pos-green' : 'pos-red'}">${fmtSigned(s.netUsd, 2, '$')}</strong></div>
     <div class="q-kpi"><span>Expectativa / Trade</span><strong class="mono">${fmtSigned(s.expectancyPts, 2)} pts (${fmtSigned(s.expectancyR, 2)}R)</strong></div>
     <div class="q-kpi"><span>Max Drawdown</span><strong class="mono">${fmtNum(s.maxDrawdownPct, 2)}% ($${fmtNum(s.maxDrawdownUsd, 0)})</strong></div>

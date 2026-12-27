@@ -6,13 +6,13 @@ import {
 } from '../types/us500.js';
 
 const BASELINE_REF = {
-  label: 'Backtest Oficial 11m (1 feb – 24 dic 2026 · TD Master v2.1 S1+S3)',
-  trades: 313,
-  winRatePct: 57.83,
-  profitFactor: 1.56,
-  netPts: 1156.5,
-  maxDdPct: 2.07,
-  returnOverDd: 5.17,
+  label: 'Backtest Oficial 26m FxPro #USSPX500 (2024–2026 · 09:30–11:30 · minRr 0.50)',
+  trades: 480,
+  winRatePct: 52.5,
+  profitFactor: 1.4,
+  netPts: 1537.4,
+  maxDdPct: 2.55,
+  returnOverDd: 5.87,
 };
 
 const TARGET_SAMPLE_SIZE = 50;
@@ -241,14 +241,14 @@ export function buildHeadQuantReport(
       detail:
         'Aún hay pocos trades registrados en vivo para modificar parámetros de TD Master v2.1 sin riesgo de sobreajuste.',
       suggestedAction:
-        'Mantener intactos los parámetros campeones (S1+S3, 09:30–12:30 ET, SL 8–50 pts) hasta superar 50 trades cerrados.',
+        'Mantener intactos los parámetros campeones (S1+S3, 09:30–11:30 ET, minRrPreNY 0.50, SL 8–50 pts) hasta superar 50 trades cerrados.',
     });
   } else {
-    if (pf >= 1.4) {
+    if (pf >= 1.35) {
       findings.push({
         severity: 'STRENGTH',
         category: 'RISK',
-        title: `Ventaja viva alineada con el backtest (PF ${round2(pf)})`,
+        title: `Ventaja viva alineada con el backtest 26m (PF ${round2(pf)})`,
         detail: `Con ${n} trades cerrados, la expectativa media es ${round2(netPts / n)} pts/trade (${round2(sumR / n)}R) y el MaxDD se mantiene en ${round2(maxDdPct)}%.`,
         suggestedAction:
           'Conservar reglas actuales y evaluar escalar gradualmente el lote fijo o el riesgo % si el DD sigue < 4%.',
@@ -257,10 +257,10 @@ export function buildHeadQuantReport(
       findings.push({
         severity: 'ACTION',
         category: 'RISK',
-        title: `Desviación frente al benchmark histórico (PF ${round2(pf)} vs 1.56)`,
-        detail: `El rendimiento real está por debajo del backtest de 11 meses. Revisar slippage en apertura NY y divergencia entre S1 y S3.`,
+        title: `Desviación frente al benchmark histórico 26m (PF ${round2(pf)} vs 1.40)`,
+        detail: `El rendimiento real está por debajo del backtest de 26 meses en FxPro #USSPX500. Revisar slippage en apertura NY y divergencia entre S1 y S3.`,
         suggestedAction:
-          'Auditar si las pérdidas se concentran en una franja horaria específica o en stops > 30 pts antes de tocar el motor.',
+          'Auditar si las pérdidas se concentran en una franja horaria específica o en S1_BASE_TP antes de tocar el motor.',
       });
     }
   }
@@ -275,7 +275,7 @@ export function buildHeadQuantReport(
         suggestedAction:
           fam.key === 'S3'
             ? 'Verificar si subir s3MinRrTarget de 1.0 a 1.25 mejora la selección de reversiones hacia SMA 40.'
-            : 'Revisar si minRrPreNY = 0.25 filtra entradas S1 demasiado pegadas al extremo Pre-NY.',
+            : 'Evaluar subir minRrPreNY de 0.50 a 1.25 si S1_BASE_TP concentra pérdidas (en 26m redujo el DD a $199).',
       });
     } else if (fam.trades >= 5 && fam.profitFactor >= 1.6) {
       findings.push({
@@ -337,7 +337,7 @@ export function buildHeadQuantReport(
     `Muestra (${scope}): ${n} trades cerrados [${sampleStatus === 'STATISTICALLY_VALID' ? 'ESTADÍSTICAMENTE VÁLIDA' : sampleStatus === 'EMERGING' ? 'TENDENCIA EMERGENTE' : 'RECOLECTANDO MUESTRA'}]`,
     `• Win Rate: ${round2(n > 0 ? (wins / n) * 100 : 0)}% (${wins}W / ${losses}L) | PF: ${round2(pf)} | Net: ${netPts >= 0 ? '+' : ''}${round2(netPts)} pts (${netUsd >= 0 ? '+' : ''}$${round2(netUsd)})`,
     `• Expectativa: ${round2(n > 0 ? netPts / n : 0)} pts/trade (${round2(n > 0 ? sumR / n : 0)}R) | MaxDD: $${round2(maxDdUsd)} (${round2(maxDdPct)}%)`,
-    `• Benchmark backtest 11m: 313 trades | WR 57.83% | PF 1.56 | +1,156.5 pts | MaxDD 2.07%`,
+    `• Benchmark FxPro 26m (09:30–11:30 · minRr 0.50): 480 trades | WR 52.5% | PF 1.40 | +1,537.4 pts | 3/3 años +`,
   ];
   if (bestSetup) {
     lines.push(`• Mejor setup actual: ${bestSetup.label} (${bestSetup.trades}t, WR ${bestSetup.winRatePct}%, PF ${bestSetup.profitFactor}, ${bestSetup.netPts >= 0 ? '+' : ''}${bestSetup.netPts} pts)`);

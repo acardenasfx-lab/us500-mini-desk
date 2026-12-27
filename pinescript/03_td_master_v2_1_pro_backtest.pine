@@ -65,7 +65,7 @@ allowShorts    = input.bool(true,  "Habilitar Cortos (SELL)", group=grpRisk)
 // ── 3. Ajustes Setup 1 y Setup 2 (Tendencia) ─────────────────────────────────
 grpS12         = "3. Ajustes Setup 1 y Setup 2 (Tendencia)"
 reqSlopeS2     = input.bool(false, "Exigir pendiente SMA 40 en Setup 2", group=grpS12)
-minRrPreNY     = input.float(0.0,  "R:R mínimo hacia Pre-NY (S1/S2)", minval=0.0, step=0.05, group=grpS12)
+minRrPreNY     = input.float(0.50, "R:R mínimo hacia Pre-NY (S1/S2)", minval=0.0, step=0.05, group=grpS12)
 trailOnlyBES12 = input.bool(false, "Trailing solo >= Breakeven (S1/S2)", group=grpS12)
 allowReentryS2 = input.bool(false, "Re-entrada S2 al cerrar fuera de Res/Sup Pre-NY", group=grpS12)
 reentryAtrMult = input.float(1.0,  "Multiplicador ATR solo para Re-entrada Pre-NY S2", minval=0.5, step=0.25, group=grpS12)
@@ -83,7 +83,7 @@ s3TrailOnlyBE  = input.bool(true,  "S3 Trailing solo >= Breakeven", group=grpS3)
 // ── 5. Sesiones (America/New_York) ───────────────────────────────────────────
 grpSess      = "5. Sesiones (America/New_York)"
 nySession    = input.session("0930-1600", "Sesión operativa NY (cierra plano al fin)", group=grpSess)
-entrySession = input.session("0930-1230", "Ventana permitida para NUEVAS entradas", group=grpSess)
+entrySession = input.session("0930-1130", "Ventana permitida para NUEVAS entradas", group=grpSess)
 preSession   = input.session("1600-0930", "Sesión Pre-NY (Resistencia/Soporte)", group=grpSess)
 tzName       = input.string("America/New_York", "Zona horaria", group=grpSess)
 

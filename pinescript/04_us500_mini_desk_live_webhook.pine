@@ -45,7 +45,7 @@ fracRight      = input.int(2,    "Fractal derecha", minval=1, maxval=5, group=gC
 minSlPts       = input.float(8.0,  "Stop Loss mínimo (pts)", minval=1.0, step=1.0, group=gCore)
 maxSlPts       = input.float(50.0, "Stop Loss máximo (pts)", minval=5.0, step=1.0, group=gCore)
 slBuffer       = input.float(0.0,  "Buffer SL (pts)", minval=0.0, step=0.1, group=gCore)
-minRrPreNY     = input.float(0.0,  "R:R mínimo hacia Pre-NY (S1)", minval=0.0, step=0.05, group=gCore)
+minRrPreNY     = input.float(0.50, "R:R mínimo hacia Pre-NY (S1)", minval=0.0, step=0.05, group=gCore)
 trailOnlyBES1  = input.bool(false, "Trailing S1 solo >= Breakeven", group=gCore)
 s3EnableDbl    = input.bool(true,  "S3 Gatillo A: Doble Fractal", group=gCore)
 s3ReqDivDbl    = input.bool(true,  "S3 Exigir Div RSI en Doble Fractal", group=gCore)
@@ -57,7 +57,7 @@ s3TrailOnlyBE  = input.bool(true,  "S3 Trailing solo >= Breakeven", group=gCore)
 // ── 2. Sesiones (America/New_York) ───────────────────────────────────────────
 gSess = "2. Sesiones NY"
 nySession    = input.session("0930-1600", "Sesión operativa NY", group=gSess)
-entrySession = input.session("0930-1230", "Ventana NUEVAS entradas NY", group=gSess)
+entrySession = input.session("0930-1130", "Ventana NUEVAS entradas NY", group=gSess)
 preSession   = input.session("1600-0930", "Sesión Pre-NY (H/L)", group=gSess)
 tzName       = input.string("America/New_York", "Zona horaria", group=gSess)
 
