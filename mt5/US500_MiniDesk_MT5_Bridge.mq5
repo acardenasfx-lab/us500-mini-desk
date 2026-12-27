@@ -1,13 +1,16 @@
 //+------------------------------------------------------------------+
 //|                                   US500_MiniDesk_MT5_Bridge.mq5  |
-//|         US500 Mini-Desk · TD Master v2.1 (S1+S3) · Puente MT5    |
+//|       US500 Mini-Desk · TD Master v2.2 (S1+S3) · Puente MT5      |
 //|                                                                  |
 //|  Expert Advisor autocontenido (cero librerías externas).         |
 //|  Conecta tu terminal MetaTrader 5 con US500 Mini-Desk 24/7:      |
 //|   1) Preconfigurado para #usspx500 en cuenta DEMO                |
 //|   2) Bloqueo de seguridad para cuenta REAL por defecto           |
 //|   3) Deduplicación local + TTL anti-entradas tardías             |
-//|   4) Control de deslizamiento máximo (MaxSlippagePts)            |
+//|   4) Modo SL/TP Relativo (InpUseRelativeSlTp=true): traslada la  |
+//|      distancia exacta en puntos desde TradingView (Pepperstone)  |
+//|      al precio real de FxPro (#USSPX500), eliminando el desfase  |
+//|      de +5 a +9 pts entre brokers en OPEN, Trailing SL y TP S3   |
 //|   5) Soporte completo: OPEN_BUY, OPEN_SELL, MODIFY_SL,           |
 //|      MODIFY_TP (TP dinámico S3 -> SMA 40) y CLOSE_POSITION       |
 //|                                                                  |
@@ -17,25 +20,27 @@
 //|   [x] Permitir WebRequest para las URL listadas:                 |
 //|       https://us500-mini-desk-607187078044.us-west1.run.app      |
 //+------------------------------------------------------------------+
-#property copyright "US500 Mini-Desk · TD Master v2.1"
-#property version   "2.10"
+#property copyright "US500 Mini-Desk · TD Master v2.2"
+#property version   "2.20"
 #property strict
 
 #include <Trade\Trade.mqh>
 
 //--- Parámetros de Conexión
 input string InpBaseUrl           = "https://us500-mini-desk-607187078044.us-west1.run.app"; // URL del US500 Mini-Desk
-input string InpDeskToken         = "PEGA_AQUI_TU_TOKEN_PRIVADO"; // Token privado (desde Config -> Puente MT5)
-input int    InpPollSeconds       = 2;         // Frecuencia de consulta (segundos, 1-10)
+input string InpDeskToken         = "PEGA_AQUI_TU_TOKEN_PRIVADO"; // Token privado (desde Puente MT5)
+input int    InpPollSeconds       = 3;         // Frecuencia de consulta (segundos, 1-10)
 input int    InpHttpTimeoutMs     = 4000;      // Timeout WebRequest (ms)
 
-//--- Parámetros de Símbolo y Seguridad
+//--- Parámetros de Símbolo, Broker-Basis y Seguridad
 input string InpBrokerSymbol      = "#usspx500"; // Símbolo exacto en MT5 (vacío = símbolo del gráfico)
 input long   InpMagicNumber       = 50021;     // Magic Number (debe coincidir con Mini-Desk)
 input bool   InpAllowLiveAccount  = false;     // SEGURIDAD: dejar false para operar SOLO en Demo
 input double InpMaxLotsSafety     = 5.0;       // Tope máximo absoluto de lotes por orden
-input double InpMaxSlippagePts    = 5.0;       // Desviación máxima permitida vs señal TV (puntos)
-input int    InpDeviationPoints   = 30;        // Desviación técnica MT5 (ticks/points del broker)
+input bool   InpUseRelativeSlTp   = true;      // Trasladar distancias SL/TP al precio real de FxPro (evita desfase TV vs FxPro)
+input double InpMaxBasisPts       = 15.0;      // Desfase máximo permitido entre precio TV y FxPro (si Relativo=true)
+input double InpMaxSlippagePts    = 5.0;       // Slippage máximo absoluto (usado solo si InpUseRelativeSlTp=false)
+input int    InpDeviationPoints   = 30;        // Desviación técnica MT5 (points del broker)
 input bool   InpShowChartHud      = true;      // Mostrar estado del puente en esquina del gráfico
 
 CTrade g_trade;
@@ -46,10 +51,37 @@ string g_lastTicketInfo = "Ninguno";
 datetime g_lastPollOk = 0;
 int g_pollCount = 0;
 int g_execCount = 0;
+double g_lastBasis = 0.0;
+bool   g_hasBasis  = false;
 
 // Buffer circular de idempotencia local (evita ejecutar el mismo ticket 2 veces)
 string g_processedIds[64];
 int    g_processedIdx = 0;
+
+//+------------------------------------------------------------------+
+//| Persistencia ligera del basis MT5-TV entre reinicios             |
+//+------------------------------------------------------------------+
+string BasisGvName()
+{
+   return "US500_MD_BASIS_" + IntegerToString((int)InpMagicNumber);
+}
+
+void SaveBasis(const double basis)
+{
+   g_lastBasis = basis;
+   g_hasBasis  = true;
+   GlobalVariableSet(BasisGvName(), basis);
+}
+
+void LoadBasis()
+{
+   string gv = BasisGvName();
+   if(GlobalVariableCheck(gv))
+   {
+      g_lastBasis = GlobalVariableGet(gv);
+      g_hasBasis  = true;
+   }
+}
 
 //+------------------------------------------------------------------+
 //| Utilidad: codificación URL mínima (# -> %23, espacio -> %20)     |
@@ -148,9 +180,9 @@ double NormalizeBrokerLots(const string sym, double rawLots)
 }
 
 //+------------------------------------------------------------------+
-//| Validar distancia mínima de stops del broker                     |
+//| Normalizar precio de SL/TP                                       |
 //+------------------------------------------------------------------+
-double SanitizeStopPrice(const string sym, const double price, const int digits)
+double SanitizeStopPrice(const double price, const int digits)
 {
    if(price <= 0.0) return 0.0;
    return NormalizeDouble(price, digits);
@@ -208,15 +240,14 @@ void ExecuteTicketLine(const string line)
    double tpRaw          = StringToDouble(fields[7]);
    double serverMaxSlip  = StringToDouble(fields[8]);
    long   expiresUnix    = (long)StringToInteger(fields[9]);
-   string comment        = (count >= 11) ? fields[10] : "TDv21";
+   string comment        = (count >= 11) ? fields[10] : "TDv22";
 
    if(ticketId == "" || IsTicketProcessed(ticketId))
       return;
 
    string sym = (g_symbol != "") ? g_symbol : ResolveBrokerSymbol(serverSym);
    int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-   double sl  = SanitizeStopPrice(sym, slRaw, digits);
-   double tp  = SanitizeStopPrice(sym, tpRaw, digits);
+   double stopLevelPts = (double)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) * SymbolInfoDouble(sym, SYMBOL_POINT);
 
    g_trade.SetExpertMagicNumber(magic > 0 ? magic : InpMagicNumber);
    g_trade.SetDeviationInPoints(InpDeviationPoints);
@@ -246,20 +277,61 @@ void ExecuteTicketLine(const string line)
          return;
       }
 
-      // Salvaguarda 3: filtro de deslizamiento máximo frente al precio de señal TV
-      double effMaxSlip = (serverMaxSlip > 0.0) ? MathMin(InpMaxSlippagePts, serverMaxSlip) : InpMaxSlippagePts;
-      if(signalPrice > 0.0 && effMaxSlip > 0.0)
+      double sl = SanitizeStopPrice(slRaw, digits);
+      double tp = SanitizeStopPrice(tpRaw, digits);
+      double appliedBasis = 0.0;
+
+      if(signalPrice > 0.0)
       {
-         double diffPts = MathAbs(marketPx - signalPrice);
-         if(diffPts > effMaxSlip)
+         double diffPts = marketPx - signalPrice;
+         double absDiff = MathAbs(diffPts);
+
+         if(InpUseRelativeSlTp)
          {
-            MarkTicketProcessed(ticketId);
-            string msg = "Deslizamiento excedido: " + DoubleToString(diffPts, 2) + " pts > max " + DoubleToString(effMaxSlip, 2) + " pts (MT5=" + DoubleToString(marketPx, digits) + " vs TV=" + DoubleToString(signalPrice, digits) + ")";
-            Print("[US500-MT5] RECHAZADO ", ticketId, ": ", msg);
-            SendAckToDesk(ticketId, "EXPIRED", "", marketPx, msg);
-            g_lastTicketInfo = ticketId + " RECHAZADO (Slippage)";
-            return;
+            // Salvaguarda anti-símbolo erróneo: verificar que el basis TV->FxPro esté dentro de InpMaxBasisPts
+            if(InpMaxBasisPts > 0.0 && absDiff > InpMaxBasisPts)
+            {
+               MarkTicketProcessed(ticketId);
+               string msg = "Basis TV->MT5 excedido: " + DoubleToString(absDiff, 2) + " pts > max " + DoubleToString(InpMaxBasisPts, 2) + " pts (MT5=" + DoubleToString(marketPx, digits) + " vs TV=" + DoubleToString(signalPrice, digits) + ")";
+               Print("[US500-MT5] RECHAZADO ", ticketId, ": ", msg);
+               SendAckToDesk(ticketId, "EXPIRED", "", marketPx, msg);
+               g_lastTicketInfo = ticketId + " RECHAZADO (Basis)";
+               return;
+            }
+            appliedBasis = diffPts;
+            SaveBasis(appliedBasis);
+            // Trasladar distancias exactas en puntos de SL y TP sobre el precio real de FxPro
+            if(slRaw > 0.0)
+               sl = SanitizeStopPrice(marketPx + (slRaw - signalPrice), digits);
+            if(tpRaw > 0.0)
+               tp = SanitizeStopPrice(marketPx + (tpRaw - signalPrice), digits);
          }
+         else
+         {
+            // Modo precio absoluto (solo si TradingView usa el mismo feed exacto que MT5)
+            double effMaxSlip = (serverMaxSlip > 0.0) ? MathMin(InpMaxSlippagePts, serverMaxSlip) : InpMaxSlippagePts;
+            if(effMaxSlip > 0.0 && absDiff > effMaxSlip)
+            {
+               MarkTicketProcessed(ticketId);
+               string msg = "Deslizamiento excedido: " + DoubleToString(absDiff, 2) + " pts > max " + DoubleToString(effMaxSlip, 2) + " pts";
+               Print("[US500-MT5] RECHAZADO ", ticketId, ": ", msg);
+               SendAckToDesk(ticketId, "EXPIRED", "", marketPx, msg);
+               g_lastTicketInfo = ticketId + " RECHAZADO (Slippage)";
+               return;
+            }
+         }
+      }
+
+      // Validar lado correcto de SL/TP respecto al precio actual
+      if(action == "OPEN_BUY")
+      {
+         if(sl > 0.0 && sl >= bid - stopLevelPts) sl = 0.0;
+         if(tp > 0.0 && tp <= ask + stopLevelPts) tp = 0.0;
+      }
+      else
+      {
+         if(sl > 0.0 && sl <= ask + stopLevelPts) sl = 0.0;
+         if(tp > 0.0 && tp >= bid - stopLevelPts) tp = 0.0;
       }
 
       double lots = NormalizeBrokerLots(sym, lotsRaw);
@@ -276,7 +348,8 @@ void ExecuteTicketLine(const string line)
          if(fillPx <= 0.0) fillPx = marketPx;
          MarkTicketProcessed(ticketId);
          g_execCount++;
-         string okNote = "Ejecutado en MT5 " + g_accountMode + " (" + sym + ")";
+         string basisTag = InpUseRelativeSlTp ? (" | Basis " + (appliedBasis >= 0 ? "+" : "") + DoubleToString(appliedBasis, 2) + " pts | SL=" + DoubleToString(sl, digits) + " TP=" + DoubleToString(tp, digits)) : "";
+         string okNote = "Ejecutado MT5 " + g_accountMode + " (" + sym + ")" + basisTag;
          Print("[US500-MT5] OK ", action, " ", sym, " ", lots, "L @ ", fillPx, " SL=", sl, " TP=", tp, " Order#", ord);
          SendAckToDesk(ticketId, "ACK_MT5", IntegerToString((long)ord), fillPx, okNote);
          g_lastTicketInfo = action + " " + DoubleToString(lots, 2) + "L @ " + DoubleToString(fillPx, digits);
@@ -286,7 +359,6 @@ void ExecuteTicketLine(const string line)
          uint rc = g_trade.ResultRetcode();
          string errDesc = g_trade.ResultRetcodeDescription();
          Print("[US500-MT5] FALLO ", action, " retcode=", rc, " ", errDesc);
-         // Si el error es definitivo (mercado cerrado / sin margen / invalid stops), marcar EXPIRED para no ciclar
          if(rc == TRADE_RETCODE_MARKET_CLOSED || rc == TRADE_RETCODE_NO_MONEY || rc == TRADE_RETCODE_TRADE_DISABLED || rc == TRADE_RETCODE_INVALID_VOLUME)
          {
             MarkTicketProcessed(ticketId);
@@ -301,7 +373,28 @@ void ExecuteTicketLine(const string line)
    if(action == "MODIFY_SL" || action == "MODIFY_TP")
    {
       int modified = 0;
+      double appliedPrice = 0.0;
       long targetMagic = (magic > 0) ? magic : InpMagicNumber;
+      double midPx = (ask > 0.0 && bid > 0.0) ? (ask + bid) * 0.5 : (bid > 0.0 ? bid : ask);
+
+      // Calcular basis en tiempo real para trasladar Trailing SL o TP dinámico S3 al precio de FxPro
+      double shift = 0.0;
+      if(InpUseRelativeSlTp)
+      {
+         if(signalPrice > 0.0 && midPx > 0.0 && MathAbs(midPx - signalPrice) <= InpMaxBasisPts)
+         {
+            shift = midPx - signalPrice;
+            SaveBasis(shift);
+         }
+         else if(g_hasBasis)
+         {
+            shift = g_lastBasis;
+         }
+      }
+
+      double targetSl = (slRaw > 0.0) ? SanitizeStopPrice(slRaw + shift, digits) : 0.0;
+      double targetTp = (tpRaw > 0.0) ? SanitizeStopPrice(tpRaw + shift, digits) : 0.0;
+
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
          ulong posTicket = PositionGetTicket(i);
@@ -309,29 +402,58 @@ void ExecuteTicketLine(const string line)
          if(PositionGetString(POSITION_SYMBOL) != sym) continue;
          if(PositionGetInteger(POSITION_MAGIC) != targetMagic) continue;
 
+         ENUM_POSITION_TYPE pType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
          double curSl = PositionGetDouble(POSITION_SL);
          double curTp = PositionGetDouble(POSITION_TP);
-         double newSl = (action == "MODIFY_SL" && sl > 0.0) ? sl : curSl;
-         double newTp = (action == "MODIFY_TP" && tp > 0.0) ? tp : (tp > 0.0 ? tp : curTp);
+         double newSl = curSl;
+         double newTp = curTp;
+
+         if(action == "MODIFY_SL" && targetSl > 0.0)
+         {
+            // Protección: el Trailing SL solo puede mejorar (nunca aflojar el riesgo)
+            if(pType == POSITION_TYPE_BUY)
+            {
+               if((curSl <= 0.0 || targetSl > curSl) && targetSl < bid - stopLevelPts)
+                  newSl = targetSl;
+            }
+            else if(pType == POSITION_TYPE_SELL)
+            {
+               if((curSl <= 0.0 || targetSl < curSl) && targetSl > ask + stopLevelPts)
+                  newSl = targetSl;
+            }
+         }
+         if(action == "MODIFY_TP" && targetTp > 0.0)
+         {
+            if(pType == POSITION_TYPE_BUY && targetTp > ask + stopLevelPts)
+               newTp = targetTp;
+            else if(pType == POSITION_TYPE_SELL && targetTp < bid - stopLevelPts)
+               newTp = targetTp;
+         }
 
          if(MathAbs(newSl - curSl) < _Point && MathAbs(newTp - curTp) < _Point)
          {
             modified++;
+            appliedPrice = (action == "MODIFY_SL") ? newSl : newTp;
             continue;
          }
 
          if(g_trade.PositionModify(posTicket, newSl, newTp))
+         {
             modified++;
+            appliedPrice = (action == "MODIFY_SL") ? newSl : newTp;
+         }
          else
+         {
             Print("[US500-MT5] Error PositionModify #", posTicket, " rc=", g_trade.ResultRetcode());
+         }
       }
       MarkTicketProcessed(ticketId);
       g_execCount++;
       string note = (modified > 0)
-         ? (action + " aplicado en " + IntegerToString(modified) + " posición(es)")
+         ? (action + " aplicado en " + IntegerToString(modified) + " pos. (Basis " + (shift >= 0 ? "+" : "") + DoubleToString(shift, 2) + " pts)")
          : (action + ": sin posición abierta en MT5");
-      SendAckToDesk(ticketId, "ACK_MT5", IntegerToString(modified), (action == "MODIFY_SL" ? sl : tp), note);
-      g_lastTicketInfo = action + " (" + IntegerToString(modified) + ")";
+      SendAckToDesk(ticketId, "ACK_MT5", IntegerToString(modified), appliedPrice, note);
+      g_lastTicketInfo = action + " @ " + DoubleToString(appliedPrice, digits);
       return;
    }
 
@@ -388,12 +510,16 @@ void UpdateChartHud()
       }
    }
 
+   string basisStr = InpUseRelativeSlTp
+      ? ("RELATIVO (MaxBasis " + DoubleToString(InpMaxBasisPts, 1) + " pts" + (g_hasBasis ? (", Ult " + (g_lastBasis >= 0 ? "+" : "") + DoubleToString(g_lastBasis, 2)) : "") + ")")
+      : ("ABSOLUTO (MaxSlip " + DoubleToString(InpMaxSlippagePts, 1) + " pts)");
+
    string txt = "";
-   txt += "=== US500 MINI-DESK · PUENTE MT5 v2.1 ===\n";
+   txt += "=== US500 MINI-DESK · PUENTE MT5 v2.2 ===\n";
    txt += "Estado: " + g_lastStatus + "\n";
    txt += "Cuenta: " + g_accountMode + " | Balance: $" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + " | Equity: $" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
    txt += "Símbolo MT5: " + g_symbol + " | Magic: " + IntegerToString((int)InpMagicNumber) + "\n";
-   txt += "Salvaguardas: MaxSlip " + DoubleToString(InpMaxSlippagePts, 1) + " pts | MaxLot " + DoubleToString(InpMaxLotsSafety, 2) + " | LiveLock=" + (InpAllowLiveAccount ? "OFF" : "DEMO_ONLY") + "\n";
+   txt += "Modo SL/TP: " + basisStr + " | LiveLock=" + (InpAllowLiveAccount ? "OFF" : "DEMO_ONLY") + "\n";
    txt += "Posiciones abiertas: " + IntegerToString(openCount) + " (Flotante: $" + DoubleToString(openProfit, 2) + ")\n";
    txt += "Polls: " + IntegerToString(g_pollCount) + " | Tickets ejecutados: " + IntegerToString(g_execCount) + "\n";
    txt += "Último ticket: " + g_lastTicketInfo;
@@ -429,6 +555,7 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
    }
 
+   LoadBasis();
    g_symbol = ResolveBrokerSymbol(InpBrokerSymbol);
    g_trade.SetExpertMagicNumber(InpMagicNumber);
    g_trade.SetDeviationInPoints(InpDeviationPoints);
@@ -437,7 +564,7 @@ int OnInit()
    EventSetTimer(sec);
    g_lastStatus = "Conectando cada " + IntegerToString(sec) + "s...";
    UpdateChartHud();
-   Print("[US500-MT5] Iniciado correctamente | Cuenta=", g_accountMode, " | Símbolo=", g_symbol, " | Magic=", InpMagicNumber);
+   Print("[US500-MT5] v2.20 iniciado | Cuenta=", g_accountMode, " | Símbolo=", g_symbol, " | RelativeSLTP=", InpUseRelativeSlTp);
    return INIT_SUCCEEDED;
 }
 
@@ -464,7 +591,7 @@ void OnTimer()
       + "&format=mt5"
       + "&account=" + UrlEncodeSimple(g_accountMode)
       + "&symbol=" + UrlEncodeSimple(g_symbol)
-      + "&ver=2.10"
+      + "&ver=2.20"
       + "&balance=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2)
       + "&equity=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2);
 
