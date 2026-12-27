@@ -330,7 +330,7 @@ function renderMt5Queue(queue) {
       <td>${escapeHtml(t.setup)}</td>
       <td><span class="status-pill ${t.status === 'ACK_MT5' ? 'pill-live' : t.status === 'PENDING_MT5' ? 'pill-idle' : 'pill-flat'}">${t.status}</span></td>
       <td>
-        ${t.status === 'PENDING_MT5' ? `<button class="btn btn-sm btn-ghost" data-ack="${escapeHtml(t.ticketId)}">Sim ACK</button>` : escapeHtml(t.mt5OrderNumber || '—')}
+        ${t.status === 'PENDING_MT5' ? `<button class="btn btn-sm btn-ghost" data-ack="${escapeHtml(t.ticketId)}">Sim ACK</button>` : `<span class="mono">${escapeHtml(t.mt5OrderNumber ? `#${t.mt5OrderNumber}` : '')}</span> <span class="muted-sm">${escapeHtml(t.mt5Note || '—')}</span>`}
       </td>
     </tr>
   `).join('');

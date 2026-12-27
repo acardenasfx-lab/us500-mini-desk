@@ -612,20 +612,18 @@ export class Us500MiniDeskStore {
    * para verificar la ejecución punta a punta en cuenta Demo sin esperar la sesión NY.
    */
   public enqueueMt5DemoTestTicket(action: 'OPEN_BUY' | 'CLOSE_POSITION', lots = 0.01): Mt5OrderTicket {
-    const px = this.market.price;
-    const sl = action === 'OPEN_BUY' && px !== null ? round2(px - 20) : null;
-    const tp = action === 'OPEN_BUY' && px !== null ? round2(px + 25) : null;
+    // Prueba pura de conectividad a mercado en MT5 (sin usar precios de simulaciones previas)
     const ticket = buildMt5Ticket({
       tradeId: `DEMO-TEST-${Date.now().toString(36).toUpperCase()}`,
       action,
-      price: px,
-      stopLoss: sl,
-      takeProfit: tp,
+      price: null,
+      stopLoss: null,
+      takeProfit: null,
       lots: Math.max(0.01, round2(lots)),
       setup: 'MT5_DEMO_TEST',
       origin: 'TV_LIVE',
       config: { ...this.config, mt5Enabled: true },
-      note: 'Prueba manual de conectividad hacia MT5 Demo',
+      note: 'Prueba manual a mercado hacia MT5 Demo',
     });
     this.mt5Queue = pushMt5Ticket(this.mt5Queue, ticket);
     this.updatedAt = new Date().toISOString();
@@ -668,6 +666,9 @@ export class Us500MiniDeskStore {
     this.webhookLogs = this.webhookLogs.filter((l) => l.origin !== 'SIM');
     if (this.activePosition?.origin === 'SIM') {
       this.activePosition = null;
+    }
+    if (!this.market.liveConnected) {
+      this.market = defaultMarketState();
     }
     this.lastHeadQuantReport = buildHeadQuantReport(this.trades, this.config.initialCapital, 'ALL');
     this.updatedAt = new Date().toISOString();
