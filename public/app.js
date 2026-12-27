@@ -82,7 +82,9 @@ function renderAuth(auth) {
   const base = window.location.origin;
   const tok = auth?.webhookToken || 'INICIA_SESION_CON_GOOGLE';
   $('webhookUrlInput').value = `${base}/api/us500/webhooks/tv?token=${tok}`;
-  $('mt5PendingUrl').value = `${base}/api/us500/mt5/pending?token=${tok}`;
+  $('mt5TokenOnly').value = tok;
+  $('mt5WebReqUrl').value = base;
+  $('mt5PendingUrl').value = `${base}/api/us500/mt5/pending?token=${tok}&format=mt5`;
   $('mt5AckUrl').value = `${base}/api/us500/mt5/ack?token=${tok}`;
 
   const secParts = [];
@@ -127,12 +129,31 @@ function renderMarket(snap) {
     badge.className = 'status-pill pill-idle';
   }
 
+  // Telemetría EA MT5 en tiempo real
+  const mt5 = snap.mt5Telemetry;
+  const mt5Badge = $('mt5ConnBadge');
+  const mt5Txt = $('mt5TelemetryText');
+  if (mt5 && mt5.connected) {
+    mt5Badge.textContent = `● MT5 ${mt5.accountMode} Online`;
+    mt5Badge.className = 'status-pill pill-live';
+    const balStr = mt5.balance !== null ? ` · Balance $${fmtNum(mt5.balance, 2)} · Equity $${fmtNum(mt5.equity ?? mt5.balance, 2)}` : '';
+    mt5Txt.innerHTML = `<strong class="pos-green">● EA MT5 Conectado (${escapeHtml(mt5.accountMode)})</strong> · Símbolo <code>${escapeHtml(mt5.brokerSymbol || snap.config.mt5Symbol)}</code>${balStr} · Último poll: ${fmtTime(mt5.lastPollAt)}`;
+  } else if (mt5 && mt5.lastPollAt) {
+    mt5Badge.textContent = '● MT5 Desconectado';
+    mt5Badge.className = 'status-pill pill-idle';
+    mt5Txt.innerHTML = `EA MT5 sin latido reciente (último: ${fmtTime(mt5.lastPollAt)} · ${escapeHtml(mt5.accountMode)} · ${escapeHtml(mt5.brokerSymbol || '')}).`;
+  } else {
+    mt5Badge.textContent = '● MT5 Offline';
+    mt5Badge.className = 'status-pill pill-flat';
+    mt5Txt.innerHTML = `EA MT5: Sin conexión todavía. Descarga e instala <strong>US500_MiniDesk_MT5_Bridge.mq5</strong> en tu cuenta Demo (${escapeHtml(snap.config.mt5Symbol)}).`;
+  }
+
   const c = snap.config;
   $('specSizing').textContent =
     c.sizingMode === 'RISK_PCT'
       ? `Riesgo Dinámico: ${c.riskPct}% por trade ($${c.pointValueUsd}/pt)`
       : `Lote Fijo: ${fmtNum(c.fixedLots, 2)} lotes ($${c.pointValueUsd}/pt)`;
-  $('specMt5').textContent = `${c.mt5Enabled ? 'Activo' : 'Pausado'} · Símbolo ${c.mt5Symbol} · Magic ${c.magicNumber}`;
+  $('specMt5').textContent = `${c.mt5Enabled ? 'Activo' : 'Pausado'} · ${c.mt5Symbol} · Magic ${c.magicNumber} · TTL ${c.openTicketTtlSec ?? 120}s · MaxSlip ${c.maxSlippagePts ?? 5} pts`;
   $('mt5MagicTag').textContent = `Magic ${c.magicNumber} · ${c.mt5Symbol}`;
 
   // Poblar inputs del modal si no están enfocados
@@ -145,6 +166,8 @@ function renderMarket(snap) {
     $('cfgComm').value = c.commissionPerLot;
     $('cfgMt5Sym').value = c.mt5Symbol;
     $('cfgMagic').value = c.magicNumber;
+    $('cfgTtlSec').value = c.openTicketTtlSec ?? 120;
+    $('cfgMaxSlip').value = c.maxSlippagePts ?? 5;
     $('cfgMt5Enabled').checked = Boolean(c.mt5Enabled);
   }
 }
@@ -500,12 +523,36 @@ function bindEvents() {
           commissionPerLot: Number($('cfgComm').value),
           mt5Symbol: $('cfgMt5Sym').value,
           magicNumber: Number($('cfgMagic').value),
+          openTicketTtlSec: Number($('cfgTtlSec').value),
+          maxSlippagePts: Number($('cfgMaxSlip').value),
           mt5Enabled: $('cfgMt5Enabled').checked,
         }),
       });
       showToast('Configuración de Riesgo y MT5 guardada');
       await loadState();
     } catch (e) { showToast(`Error: ${e.message}`); }
+  };
+
+  $('btnMt5TestBuy').onclick = async () => {
+    try {
+      const r = await apiFetch('/api/us500/mt5/test-ticket', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'OPEN_BUY', lots: 0.01 }),
+      });
+      showToast(`Ticket MT5 Demo encolado: ${r.ticket?.ticketId} (BUY 0.01L)`);
+      await loadState();
+    } catch (e) { showToast(`Error test MT5: ${e.message}`); }
+  };
+
+  $('btnMt5TestClose').onclick = async () => {
+    try {
+      const r = await apiFetch('/api/us500/mt5/test-ticket', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'CLOSE_POSITION', lots: 0.01 }),
+      });
+      showToast(`Ticket MT5 Demo encolado: ${r.ticket?.ticketId} (CLOSE)`);
+      await loadState();
+    } catch (e) { showToast(`Error test MT5: ${e.message}`); }
   };
 
   $('btnSaveSecrets').onclick = async () => {

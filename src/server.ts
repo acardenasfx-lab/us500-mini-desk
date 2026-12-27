@@ -16,6 +16,7 @@ import {
   formatTrailSlTelegram,
   sendTelegramMessage,
 } from './services/telegramNotifier.js';
+import { formatPendingForMql5 } from './services/mt5Bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,6 +25,7 @@ const PROJECT_ROOT = fs.existsSync(path.resolve(__dirname, '../public/index.html
   : path.resolve(__dirname, '../..');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const PINE_DIR = path.join(PROJECT_ROOT, 'pinescript');
+const MT5_DIR = path.join(PROJECT_ROOT, 'mt5');
 
 export interface CreateServerOptions {
   cloudManager?: Us500CloudManager;
@@ -216,35 +218,8 @@ export function createUs500Server(options?: CreateServerOptions) {
     }
   });
 
-  // ── Puente MT5 (Polling y ACK para Expert Advisor de MetaTrader 5) ───────────
+  // ── Puente MT5 (Polling, Telemetría EA y ACK para MetaTrader 5) ──────────────
   app.get('/api/us500/mt5/pending', async (req: Request, res: Response) => {
-    try {
-      const token =
-        (typeof req.query.token === 'string' ? req.query.token : '') ||
-        (typeof req.headers['x-desk-token'] === 'string' ? req.headers['x-desk-token'] : '');
-      let store = cloud.getDemoStore();
-      if (token) {
-        const ctx = await cloud.findContextByWebhookToken(token);
-        if (!ctx && cloud.isCloudEnabled()) {
-          res.status(401).json({ ok: false, error: 'Token MT5 inválido' });
-          return;
-        }
-        if (ctx) store = ctx.store;
-      } else {
-        const s = await resolveSession(req);
-        store = s.store;
-      }
-      res.json({
-        ok: true,
-        pending: store.getPendingMt5Tickets(),
-        serverTime: new Date().toISOString(),
-      });
-    } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  app.post('/api/us500/mt5/ack', async (req: Request, res: Response) => {
     try {
       const token =
         (typeof req.query.token === 'string' ? req.query.token : '') ||
@@ -267,13 +242,105 @@ export function createUs500Server(options?: CreateServerOptions) {
         uid = s.uid;
       }
 
-      const body = (req.body || {}) as {
+      // Registrar latido de telemetría del EA si viene con parámetros de cuenta/símbolo
+      const accountMode = typeof req.query.account === 'string' ? req.query.account : undefined;
+      const brokerSymbol = typeof req.query.symbol === 'string' ? req.query.symbol : undefined;
+      const eaVersion = typeof req.query.ver === 'string' ? req.query.ver : undefined;
+      const balanceNum = typeof req.query.balance === 'string' ? Number(req.query.balance) : undefined;
+      const equityNum = typeof req.query.equity === 'string' ? Number(req.query.equity) : undefined;
+      if (accountMode || brokerSymbol || eaVersion) {
+        store.recordMt5Poll({
+          accountMode,
+          brokerSymbol,
+          eaVersion,
+          balance: Number.isFinite(balanceNum) ? balanceNum : undefined,
+          equity: Number.isFinite(equityNum) ? equityNum : undefined,
+        });
+      }
+
+      const { pending, expiredCount } = store.getPendingMt5Tickets();
+      if (expiredCount > 0 && uid) {
+        cloud.schedulePersist(uid, true);
+      }
+
+      const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
+      if (format === 'mt5') {
+        const cfg = store.getSnapshot().config;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.send(formatPendingForMql5(pending, cfg.maxSlippagePts));
+        return;
+      }
+
+      res.json({
+        ok: true,
+        pending,
+        expiredCount,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/us500/mt5/ack', async (req: Request, res: Response) => {
+    try {
+      const token =
+        (typeof req.query.token === 'string' ? req.query.token : '') ||
+        (typeof req.headers['x-desk-token'] === 'string' ? req.headers['x-desk-token'] : '');
+      let store = cloud.getDemoStore();
+      let uid: string | null = null;
+      let tgBot = cloud.getDemoCreds().telegramBotToken;
+      let tgChat = cloud.getDemoCreds().telegramChatId;
+      if (token) {
+        const ctx = await cloud.findContextByWebhookToken(token);
+        if (!ctx && cloud.isCloudEnabled()) {
+          res.status(401).json({ ok: false, error: 'Token MT5 inválido' });
+          return;
+        }
+        if (ctx) {
+          store = ctx.store;
+          uid = ctx.uid;
+          tgBot = ctx.telegramBotToken;
+          tgChat = ctx.telegramChatId;
+        }
+      } else {
+        const s = await resolveSession(req);
+        store = s.store;
+        uid = s.uid;
+        tgBot = s.telegramBotToken;
+        tgChat = s.telegramChatId;
+      }
+
+      let body: {
         ticketId?: string;
         mt5OrderNumber?: string;
         mt5FillPrice?: number;
         note?: string;
         status?: 'ACK_MT5' | 'EXPIRED';
-      };
+      } = {};
+
+      if (typeof req.body === 'string' && req.body.includes('|')) {
+        // Formato ligero MQL5: ticketId|status|mt5OrderNumber|mt5FillPrice|note
+        const parts = req.body.trim().split('|');
+        const stRaw = (parts[1] || 'ACK_MT5').toUpperCase();
+        const fillNum = Number(parts[3]);
+        body = {
+          ticketId: parts[0]?.trim(),
+          status: stRaw === 'EXPIRED' ? 'EXPIRED' : 'ACK_MT5',
+          mt5OrderNumber: parts[2]?.trim() || undefined,
+          mt5FillPrice: Number.isFinite(fillNum) && fillNum > 0 ? fillNum : undefined,
+          note: parts.slice(4).join('|').trim() || undefined,
+        };
+      } else if (typeof req.body === 'string') {
+        try {
+          body = JSON.parse(req.body);
+        } catch {
+          body = {};
+        }
+      } else {
+        body = (req.body || {}) as typeof body;
+      }
+
       if (!body.ticketId) {
         res.status(400).json({ ok: false, error: 'Falta ticketId' });
         return;
@@ -284,7 +351,35 @@ export function createUs500Server(options?: CreateServerOptions) {
         return;
       }
       if (uid) cloud.schedulePersist(uid, true);
+
       res.json({ ok: true, ticket: updated });
+
+      if (tgBot && tgChat) {
+        const icon = updated.status === 'ACK_MT5' ? '🔌' : '⚠️';
+        const msg = [
+          `${icon} MT5 ${updated.status} · ${updated.action} (${updated.symbol})`,
+          `• Ticket: ${updated.ticketId}${updated.mt5OrderNumber ? ` | Orden #${updated.mt5OrderNumber}` : ''}`,
+          updated.mt5FillPrice ? `• Precio fill MT5: ${updated.mt5FillPrice} (${updated.lots} lotes)` : '',
+          updated.mt5Note ? `• Detalle: ${updated.mt5Note}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        void sendTelegramMessage({ botToken: tgBot, chatId: tgChat }, msg);
+      }
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/us500/mt5/test-ticket', async (req: Request, res: Response) => {
+    try {
+      const s = await resolveSession(req);
+      const body = (req.body || {}) as { action?: 'OPEN_BUY' | 'CLOSE_POSITION'; lots?: number };
+      const action = body.action === 'CLOSE_POSITION' ? 'CLOSE_POSITION' : 'OPEN_BUY';
+      const lots = typeof body.lots === 'number' && body.lots >= 0.01 ? body.lots : 0.01;
+      const ticket = s.store.enqueueMt5DemoTestTicket(action, lots);
+      if (s.uid) cloud.schedulePersist(s.uid, true);
+      res.json({ ok: true, ticket, snapshot: s.store.getSnapshot() });
     } catch (err: unknown) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -616,6 +711,18 @@ export function createUs500Server(options?: CreateServerOptions) {
       return;
     }
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(fs.readFileSync(fullPath, 'utf-8'));
+  });
+
+  // ── Descargar Expert Advisor MT5 (.mq5) directamente desde la consola ────────
+  app.get('/api/us500/mt5/ea', (_req: Request, res: Response) => {
+    const fullPath = path.join(MT5_DIR, 'US500_MiniDesk_MT5_Bridge.mq5');
+    if (!fs.existsSync(fullPath)) {
+      res.status(404).json({ ok: false, error: 'Expert Advisor .mq5 no disponible' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="US500_MiniDesk_MT5_Bridge.mq5"');
     res.send(fs.readFileSync(fullPath, 'utf-8'));
   });
 

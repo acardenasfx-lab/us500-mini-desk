@@ -66,6 +66,8 @@ export interface Us500RiskConfig {
   magicNumber: number;
   mt5Symbol: string;
   mt5Enabled: boolean;
+  openTicketTtlSec: number;
+  maxSlippagePts: number;
   maxDailyTrades: number;
   minSlPts: number;
   maxSlPts: number;
@@ -144,7 +146,7 @@ export interface Us500ClosedTrade {
   closeReason: string;
 }
 
-export type Mt5OrderAction = 'OPEN_BUY' | 'OPEN_SELL' | 'MODIFY_SL' | 'CLOSE_POSITION';
+export type Mt5OrderAction = 'OPEN_BUY' | 'OPEN_SELL' | 'MODIFY_SL' | 'MODIFY_TP' | 'CLOSE_POSITION';
 export type Mt5TicketStatus = 'PENDING_MT5' | 'ACK_MT5' | 'SIMULATED' | 'EXPIRED';
 
 export interface Mt5OrderTicket {
@@ -162,10 +164,21 @@ export interface Mt5OrderTicket {
   origin: TradeOrigin;
   status: Mt5TicketStatus;
   createdAt: string;
+  expiresAt: string | null;
   ackedAt: string | null;
   mt5OrderNumber: string | null;
   mt5FillPrice: number | null;
   mt5Note: string | null;
+}
+
+export interface Mt5BridgeTelemetry {
+  connected: boolean;
+  lastPollAt: string | null;
+  accountMode: 'DEMO' | 'REAL' | 'UNKNOWN';
+  brokerSymbol: string | null;
+  eaVersion: string | null;
+  balance: number | null;
+  equity: number | null;
 }
 
 export interface WebhookLogEntry {
@@ -257,6 +270,7 @@ export interface Us500DeskStateSnapshot {
   activePosition: Us500ActivePosition | null;
   trades: Us500ClosedTrade[];
   mt5Queue: Mt5OrderTicket[];
+  mt5Telemetry: Mt5BridgeTelemetry;
   webhookLogs: WebhookLogEntry[];
   lastHeadQuantReport: HeadQuantReport | null;
   updatedAt: string;

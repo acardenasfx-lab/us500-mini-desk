@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>US500 Mini-Desk · TD Master v2.1 (S1+S3)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070b14'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2310b981'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -17,6 +18,7 @@
     </div>
     <div class="topbar-actions">
       <span id="liveBadge" class="status-pill pill-idle">● Esperando señal TV</span>
+      <span id="mt5ConnBadge" class="status-pill pill-flat">● MT5 Offline</span>
       <button id="btnRefresh" class="btn btn-ghost" title="Actualizar estado">↻</button>
       <button id="btnConfig" class="btn btn-secondary">⚙ Webhook / Pines / Config</button>
       <div id="authArea" class="auth-area">
@@ -205,21 +207,48 @@
         <div class="panel-head wrap">
           <div>
             <h2>Puente de Ejecución MetaTrader 5 (MT5)</h2>
-            <p class="muted-sm">Cola de tickets idempotentes listos para que tu Expert Advisor (EA) en MT5 haga polling cada 1–2 segundos y ejecute en Pepperstone US500.</p>
+            <p class="muted-sm">Cola de tickets idempotentes con TTL anti-entradas tardías, control de slippage máximo y sincronización de TP dinámico S3 (SMA 40).</p>
           </div>
-          <span class="tag-cyan" id="mt5MagicTag">Magic 50021 · US500</span>
+          <div class="quant-controls">
+            <span class="tag-cyan" id="mt5MagicTag">Magic 50021 · #usspx500</span>
+            <a href="/api/us500/mt5/ea" download="US500_MiniDesk_MT5_Bridge.mq5" class="btn btn-primary btn-sm">⬇ Descargar EA (.mq5)</a>
+          </div>
+        </div>
+
+        <div class="sample-progress-box" id="mt5TelemetryBar">
+          <div class="sample-head" style="margin-bottom:0;">
+            <span id="mt5TelemetryText">EA MT5: Sin conexión todavía. Instala <strong>US500_MiniDesk_MT5_Bridge.mq5</strong> en tu cuenta Demo.</span>
+            <div class="quant-controls">
+              <button id="btnMt5TestBuy" class="btn btn-sm btn-buy">▶ Probar BUY 0.01L en MT5 Demo</button>
+              <button id="btnMt5TestClose" class="btn btn-sm btn-danger-ghost">■ Probar CLOSE en MT5 Demo</button>
+            </div>
+          </div>
         </div>
 
         <div class="endpoint-cards">
           <div class="endpoint-box">
-            <div class="ep-label">1. Endpoint Polling MT5 EA (GET)</div>
+            <div class="ep-label">1. Token Privado (pegar en InpDeskToken del EA)</div>
+            <div class="copy-row">
+              <input id="mt5TokenOnly" type="text" readonly class="mono-input" />
+              <button class="btn btn-sm btn-primary" data-copy="mt5TokenOnly">Copiar Token</button>
+            </div>
+          </div>
+          <div class="endpoint-box">
+            <div class="ep-label">2. URL WebRequest Permitida en MT5</div>
+            <div class="copy-row">
+              <input id="mt5WebReqUrl" type="text" readonly class="mono-input" />
+              <button class="btn btn-sm btn-secondary" data-copy="mt5WebReqUrl">Copiar URL</button>
+            </div>
+          </div>
+          <div class="endpoint-box">
+            <div class="ep-label">3. Endpoint Polling MT5 EA (GET)</div>
             <div class="copy-row">
               <input id="mt5PendingUrl" type="text" readonly class="mono-input" />
               <button class="btn btn-sm btn-secondary" data-copy="mt5PendingUrl">Copiar</button>
             </div>
           </div>
           <div class="endpoint-box">
-            <div class="ep-label">2. Endpoint Confirmación MT5 EA (POST)</div>
+            <div class="ep-label">4. Endpoint Confirmación MT5 EA (POST)</div>
             <div class="copy-row">
               <input id="mt5AckUrl" type="text" readonly class="mono-input" />
               <button class="btn btn-sm btn-secondary" data-copy="mt5AckUrl">Copiar</button>
@@ -239,7 +268,7 @@
                 <th>Precio / SL / TP</th>
                 <th>Setup</th>
                 <th>Estado</th>
-                <th>Acción</th>
+                <th>Orden MT5 / Acción</th>
               </tr>
             </thead>
             <tbody id="mt5QueueBody">
@@ -333,6 +362,8 @@
             <label>Comisión por Lote ($)<input id="cfgComm" type="number" step="0.05" min="0" /></label>
             <label>Símbolo MT5<input id="cfgMt5Sym" type="text" /></label>
             <label>Magic Number MT5<input id="cfgMagic" type="number" step="1" /></label>
+            <label>TTL Entrada MT5 (seg)<input id="cfgTtlSec" type="number" step="10" min="15" max="3600" /></label>
+            <label>Slippage Máx MT5 (pts)<input id="cfgMaxSlip" type="number" step="0.5" min="0.5" max="50" /></label>
           </div>
           <label class="checkbox-row mt-8">
             <input id="cfgMt5Enabled" type="checkbox" />

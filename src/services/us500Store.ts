@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   HeadQuantReport,
+  Mt5BridgeTelemetry,
   Mt5OrderTicket,
   TdMasterWebhookPayload,
   TradeOrigin,
@@ -13,14 +14,23 @@ import {
   Us500SetupFamily,
   WebhookLogEntry,
 } from '../types/us500.js';
-import { acknowledgeMt5Ticket, buildMt5Ticket, pushMt5Ticket } from './mt5Bridge.js';
+import {
+  acknowledgeMt5Ticket,
+  buildMt5Ticket,
+  expireStaleMt5Tickets,
+  pushMt5Ticket,
+} from './mt5Bridge.js';
 import { buildHeadQuantReport } from './headQuantAgent.js';
 
 const MAX_TRADES = 500;
 const MAX_LOGS = 80;
+const MAX_DEDUP_KEYS = 80;
+const MT5_ONLINE_WINDOW_MS = 45_000;
+const S3_DYNAMIC_TP_MIN_DELTA_PTS = 1.0;
 
 export interface WebhookProcessResult {
   accepted: boolean;
+  deduplicated?: boolean;
   event: string;
   summary: string;
   isUrgent: boolean;
@@ -60,8 +70,10 @@ function defaultRiskConfig(): Us500RiskConfig {
     pointValueUsd: 1.0,
     commissionPerLot: 0.25,
     magicNumber: 50021,
-    mt5Symbol: 'US500',
+    mt5Symbol: '#usspx500',
     mt5Enabled: true,
+    openTicketTtlSec: 120,
+    maxSlippagePts: 5.0,
     maxDailyTrades: 6,
     minSlPts: 8,
     maxSlPts: 50,
@@ -91,8 +103,25 @@ function defaultMarketState(): Us500MarketState {
   };
 }
 
+function defaultMt5Telemetry(): Mt5BridgeTelemetry {
+  return {
+    connected: false,
+    lastPollAt: null,
+    accountMode: 'UNKNOWN',
+    brokerSymbol: null,
+    eaVersion: null,
+    balance: null,
+    equity: null,
+  };
+}
+
 /**
  * Motor de estado y ejecución Paper/MT5 para US500 Mini-Desk (TD Master v2.1 · S1+S3).
+ * Incluye las 4 salvaguardas de producción para MT5:
+ *  1) Deduplicación de webhooks por (event + barTime + clave)
+ *  2) Expiración TTL en entradas OPEN_BUY/OPEN_SELL
+ *  3) Parámetro maxSlippagePts transmitido al EA de MT5
+ *  4) Sincronización automática de TP dinámico S3 (SMA 40) vía MODIFY_TP
  */
 export class Us500MiniDeskStore {
   private market: Us500MarketState = defaultMarketState();
@@ -100,7 +129,9 @@ export class Us500MiniDeskStore {
   private activePosition: Us500ActivePosition | null = null;
   private trades: Us500ClosedTrade[] = [];
   private mt5Queue: Mt5OrderTicket[] = [];
+  private mt5Telemetry: Mt5BridgeTelemetry = defaultMt5Telemetry();
   private webhookLogs: WebhookLogEntry[] = [];
+  private recentEventKeys: string[] = [];
   private lastHeadQuantReport: HeadQuantReport | null = null;
   private updatedAt: string = new Date().toISOString();
 
@@ -151,14 +182,62 @@ export class Us500MiniDeskStore {
     if (typeof patch.mt5Enabled === 'boolean') {
       this.config.mt5Enabled = patch.mt5Enabled;
     }
+    if (typeof patch.openTicketTtlSec === 'number' && patch.openTicketTtlSec >= 15 && patch.openTicketTtlSec <= 3600) {
+      this.config.openTicketTtlSec = Math.round(patch.openTicketTtlSec);
+    }
+    if (typeof patch.maxSlippagePts === 'number' && patch.maxSlippagePts >= 0.5 && patch.maxSlippagePts <= 50) {
+      this.config.maxSlippagePts = round2(patch.maxSlippagePts);
+    }
     this.updatedAt = new Date().toISOString();
     return { ...this.config };
   }
 
-  public processWebhook(raw: TdMasterWebhookPayload): WebhookProcessResult {
-    const nowIso = new Date().toISOString();
+  private buildDedupKey(raw: TdMasterWebhookPayload): string | null {
+    if (raw.event === 'HEARTBEAT_15M') return null;
+    if (typeof raw.barTime !== 'number' || !Number.isFinite(raw.barTime)) return null;
+    const sub =
+      raw.event === 'UPDATE_SL'
+        ? `${raw.newStopLoss ?? ''}_${raw.trailMoves ?? ''}`
+        : raw.event === 'CLOSE_POSITION'
+          ? `${raw.closeReason ?? ''}_${raw.exitPrice ?? ''}`
+          : `${raw.setup ?? ''}_${raw.entryPrice ?? ''}`;
+    return `${raw.event}|${raw.barTime}|${sub}`;
+  }
+
+  public processWebhook(raw: TdMasterWebhookPayload, nowMs = Date.now()): WebhookProcessResult {
+    const nowIso = new Date(nowMs).toISOString();
     const origin: TradeOrigin = raw.origin === 'SIM' ? 'SIM' : 'TV_LIVE';
     const event = raw.event;
+
+    // Salvaguarda 1: Deduplicación de reintentos TradingView sobre la misma vela 15m
+    if (origin === 'TV_LIVE') {
+      const dedupKey = this.buildDedupKey(raw);
+      if (dedupKey) {
+        if (this.recentEventKeys.includes(dedupKey)) {
+          const dupSummary = `Duplicado ignorado (${event} · barTime ${raw.barTime})`;
+          this.webhookLogs = [
+            {
+              id: `WH-${nowMs.toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+              receivedAt: nowIso,
+              origin,
+              event,
+              price: typeof raw.price === 'number' ? round2(raw.price) : this.market.price,
+              setup: raw.setup || this.activePosition?.setup || null,
+              summary: dupSummary,
+            },
+            ...this.webhookLogs,
+          ].slice(0, MAX_LOGS);
+          return {
+            accepted: true,
+            deduplicated: true,
+            event,
+            summary: dupSummary,
+            isUrgent: false,
+          };
+        }
+        this.recentEventKeys = [dedupKey, ...this.recentEventKeys].slice(0, MAX_DEDUP_KEYS);
+      }
+    }
 
     // 1) Actualizar cinta de mercado US500 15m
     if (typeof raw.price === 'number' && Number.isFinite(raw.price)) {
@@ -199,7 +278,6 @@ export class Us500MiniDeskStore {
     this.market.webhookCount += 1;
     if (origin === 'TV_LIVE') this.market.liveConnected = true;
 
-    // Actualizar PnL flotante + MFE/MAE si hay posición abierta
     if (this.activePosition && this.market.price !== null) {
       this.updateActiveMarkToMarket(this.market.price);
     }
@@ -236,13 +314,12 @@ export class Us500MiniDeskStore {
           ? round2(raw.takeProfit)
           : null;
 
-      // Si había una posición abierta previa sin cerrar, la cerramos administrativamente
       if (this.activePosition) {
         this.closeActiveInternal(entryPrice, 'REPLACED_BY_NEW_SIGNAL', nowIso);
       }
 
       const { lots, riskUsd } = this.computeLots(slPts);
-      const tradeId = `US500-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const tradeId = `US500-${nowMs.toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const mt5Ticket = buildMt5Ticket({
         tradeId,
         action: direction === 'LONG' ? 'OPEN_BUY' : 'OPEN_SELL',
@@ -253,6 +330,7 @@ export class Us500MiniDeskStore {
         setup,
         origin,
         config: this.config,
+        nowMs,
       });
       this.mt5Queue = pushMt5Ticket(this.mt5Queue, mt5Ticket);
 
@@ -316,6 +394,7 @@ export class Us500MiniDeskStore {
           origin,
           config: this.config,
           note: `Trailing SL #${this.activePosition.trailMoves}: ${oldSl} → ${this.activePosition.currentSL}`,
+          nowMs,
         });
         this.mt5Queue = pushMt5Ticket(this.mt5Queue, mt5Ticket);
 
@@ -358,6 +437,7 @@ export class Us500MiniDeskStore {
           origin,
           config: this.config,
           note: `Cierre ${closeReason} (${closed.pnlPts >= 0 ? '+' : ''}${closed.pnlPts} pts)`,
+          nowMs,
         });
         this.mt5Queue = pushMt5Ticket(this.mt5Queue, mt5Ticket);
 
@@ -378,21 +458,55 @@ export class Us500MiniDeskStore {
         };
       }
     } else if (event === 'HEARTBEAT_15M') {
-      // Actualizar TP dinámico SMA 40 si hay un S3 activo
-      if (this.activePosition && this.activePosition.tpDynamicSma && this.market.sma40 !== null) {
-        this.activePosition.takeProfit = this.market.sma40;
+      // Salvaguarda 4: Sincronizar TP dinámico S3 (SMA 40) con MT5 si se movió >= 1.0 pt
+      let tpTicket: Mt5OrderTicket | undefined;
+      if (
+        this.activePosition &&
+        this.activePosition.tpDynamicSma &&
+        this.market.sma40 !== null &&
+        this.market.price !== null
+      ) {
+        const sma = this.market.sma40;
+        const curPx = this.market.price;
+        const validSide =
+          this.activePosition.direction === 'LONG' ? sma > curPx + 0.5 : sma < curPx - 0.5;
+        const prevTp = this.activePosition.takeProfit;
+        const movedEnough =
+          prevTp === null || Math.abs(sma - prevTp) >= S3_DYNAMIC_TP_MIN_DELTA_PTS;
+
+        if (validSide && movedEnough) {
+          this.activePosition.takeProfit = sma;
+          tpTicket = buildMt5Ticket({
+            tradeId: this.activePosition.id,
+            action: 'MODIFY_TP',
+            price: curPx,
+            stopLoss: this.activePosition.currentSL,
+            takeProfit: sma,
+            lots: this.activePosition.lots,
+            setup: this.activePosition.setup,
+            origin,
+            config: this.config,
+            note: `TP Dinámico S3 (SMA 40): ${prevTp ?? '—'} → ${sma}`,
+            nowMs,
+          });
+          this.mt5Queue = pushMt5Ticket(this.mt5Queue, tpTicket);
+        }
       }
+
       result = {
         accepted: true,
         event,
-        summary: `Latido 15m · US500 ${this.market.price ?? '—'} · SMA40 ${this.market.sma40 ?? '—'} (${this.market.smaSlope}) · RSI ${this.market.rsi14 ?? '—'} · ${this.market.sessionPhase}`,
-        isUrgent: false,
+        summary: tpTicket
+          ? `Latido 15m · TP Dinámico S3 actualizado a SMA 40 (${this.market.sma40})`
+          : `Latido 15m · US500 ${this.market.price ?? '—'} · SMA40 ${this.market.sma40 ?? '—'} (${this.market.smaSlope}) · RSI ${this.market.rsi14 ?? '—'} · ${this.market.sessionPhase}`,
+        isUrgent: Boolean(tpTicket),
+        mt5Ticket: tpTicket,
       };
     }
 
     this.webhookLogs = [
       {
-        id: `WH-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+        id: `WH-${nowMs.toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
         receivedAt: nowIso,
         origin,
         event,
@@ -493,6 +607,59 @@ export class Us500MiniDeskStore {
     return res.closedTrade ?? null;
   }
 
+  /**
+   * Genera un ticket de prueba REAL en cola MT5 (0.01 lote por defecto o CLOSE_POSITION)
+   * para verificar la ejecución punta a punta en cuenta Demo sin esperar la sesión NY.
+   */
+  public enqueueMt5DemoTestTicket(action: 'OPEN_BUY' | 'CLOSE_POSITION', lots = 0.01): Mt5OrderTicket {
+    const px = this.market.price;
+    const sl = action === 'OPEN_BUY' && px !== null ? round2(px - 20) : null;
+    const tp = action === 'OPEN_BUY' && px !== null ? round2(px + 25) : null;
+    const ticket = buildMt5Ticket({
+      tradeId: `DEMO-TEST-${Date.now().toString(36).toUpperCase()}`,
+      action,
+      price: px,
+      stopLoss: sl,
+      takeProfit: tp,
+      lots: Math.max(0.01, round2(lots)),
+      setup: 'MT5_DEMO_TEST',
+      origin: 'TV_LIVE',
+      config: { ...this.config, mt5Enabled: true },
+      note: 'Prueba manual de conectividad hacia MT5 Demo',
+    });
+    this.mt5Queue = pushMt5Ticket(this.mt5Queue, ticket);
+    this.updatedAt = new Date().toISOString();
+    return ticket;
+  }
+
+  public recordMt5Poll(info: {
+    accountMode?: string;
+    brokerSymbol?: string;
+    eaVersion?: string;
+    balance?: number;
+    equity?: number;
+  }): void {
+    const nowIso = new Date().toISOString();
+    const modeRaw = (info.accountMode || '').toUpperCase();
+    const accountMode: Mt5BridgeTelemetry['accountMode'] =
+      modeRaw === 'DEMO' ? 'DEMO' : modeRaw === 'REAL' ? 'REAL' : this.mt5Telemetry.accountMode;
+    this.mt5Telemetry = {
+      connected: true,
+      lastPollAt: nowIso,
+      accountMode,
+      brokerSymbol: info.brokerSymbol?.trim() || this.mt5Telemetry.brokerSymbol,
+      eaVersion: info.eaVersion?.trim() || this.mt5Telemetry.eaVersion,
+      balance: typeof info.balance === 'number' && Number.isFinite(info.balance) ? round2(info.balance) : this.mt5Telemetry.balance,
+      equity: typeof info.equity === 'number' && Number.isFinite(info.equity) ? round2(info.equity) : this.mt5Telemetry.equity,
+    };
+  }
+
+  public getMt5Telemetry(nowMs = Date.now()): Mt5BridgeTelemetry {
+    const lastMs = this.mt5Telemetry.lastPollAt ? Date.parse(this.mt5Telemetry.lastPollAt) : 0;
+    const connected = lastMs > 0 && nowMs - lastMs <= MT5_ONLINE_WINDOW_MS;
+    return { ...this.mt5Telemetry, connected };
+  }
+
   public clearSimulatedData(): { removedTrades: number; removedTickets: number } {
     const beforeT = this.trades.length;
     const beforeQ = this.mt5Queue.length;
@@ -510,8 +677,13 @@ export class Us500MiniDeskStore {
     };
   }
 
-  public getPendingMt5Tickets(): Mt5OrderTicket[] {
-    return this.mt5Queue.filter((t) => t.status === 'PENDING_MT5');
+  public getPendingMt5Tickets(nowMs = Date.now()): { pending: Mt5OrderTicket[]; expiredCount: number } {
+    const expiredCount = expireStaleMt5Tickets(this.mt5Queue, nowMs);
+    if (expiredCount > 0) this.updatedAt = new Date(nowMs).toISOString();
+    return {
+      pending: this.mt5Queue.filter((t) => t.status === 'PENDING_MT5'),
+      expiredCount,
+    };
   }
 
   public ackMt5Ticket(
@@ -581,6 +753,7 @@ export class Us500MiniDeskStore {
   }
 
   public getSnapshot(): Us500DeskStateSnapshot {
+    expireStaleMt5Tickets(this.mt5Queue);
     return {
       strategyVersion: 'TD Master v2.1 (S1+S3)',
       market: { ...this.market },
@@ -588,6 +761,7 @@ export class Us500MiniDeskStore {
       activePosition: this.activePosition ? { ...this.activePosition } : null,
       trades: this.trades.map((t) => ({ ...t })),
       mt5Queue: this.mt5Queue.map((q) => ({ ...q })),
+      mt5Telemetry: this.getMt5Telemetry(),
       webhookLogs: this.webhookLogs.map((l) => ({ ...l })),
       lastHeadQuantReport:
         this.lastHeadQuantReport ?? buildHeadQuantReport(this.trades, this.config.initialCapital, 'ALL'),
@@ -602,6 +776,10 @@ export class Us500MiniDeskStore {
     }
     if (raw.config && typeof raw.config === 'object') {
       this.config = { ...defaultRiskConfig(), ...raw.config };
+      // Migrar símbolo por defecto US500 -> #usspx500 si aún estaba en el default inicial
+      if (this.config.mt5Symbol === 'US500') {
+        this.config.mt5Symbol = '#usspx500';
+      }
     }
     if (raw.activePosition && typeof raw.activePosition === 'object') {
       this.activePosition = { ...raw.activePosition };
@@ -613,6 +791,9 @@ export class Us500MiniDeskStore {
     }
     if (Array.isArray(raw.mt5Queue)) {
       this.mt5Queue = raw.mt5Queue.slice(0, 120);
+    }
+    if (raw.mt5Telemetry && typeof raw.mt5Telemetry === 'object') {
+      this.mt5Telemetry = { ...defaultMt5Telemetry(), ...raw.mt5Telemetry };
     }
     if (Array.isArray(raw.webhookLogs)) {
       this.webhookLogs = raw.webhookLogs.slice(0, MAX_LOGS);
