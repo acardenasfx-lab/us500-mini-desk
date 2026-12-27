@@ -1,0 +1,696 @@
+//@version=6
+// =============================================================================
+// US500 MINI-DESK · TD MASTER v2.1 [LIVE WEBHOOK INDICATOR — PINE v6]
+// -----------------------------------------------------------------------------
+// Indicador oficial de producción para alimentar el US500 Mini-Desk 24/7
+// y generar tickets de ejecución limpios para MetaTrader 5 (MT5).
+//
+// Lógica 1:1 con el campeón TD Master v2.1 Pro (S1 + S3 · PF 1.559):
+//   · Sesión NY: 09:30–16:00 ET | Nuevas entradas: 09:30–12:30 ET
+//   · Pre-NY puro: 16:00–09:30 ET (Asia + Londres)
+//   · Setup 1 (Base 5ta vela + Apertura NY 09:30 + Ruptura Armada)
+//   · Setup 3 (Reversión a la Media hacia SMA 40: Doble Fractal + Violación BS/SS)
+//   · Trailing Stop Fractal + Salida por Divergencia RSI + Cierre NY 16:00
+//
+// Configuración de Alerta en TradingView (1 sola alerta):
+//   · Gráfico: PEPPERSTONE:US500 · 15m
+//   · Condición: "US500 Mini-Desk Webhook" → "Cualquier llamada a función alert()"
+//   · Webhook URL: pegar la URL directa desde la consola del US500 Mini-Desk
+// =============================================================================
+indicator(
+    title="US500 Mini-Desk · TD Master v2.1 [LIVE WEBHOOK]",
+    shorttitle="US500 Mini-Desk Live",
+    overlay=true,
+    max_lines_count=300,
+    max_labels_count=400
+)
+
+// ── 0. Motores y Webhook ─────────────────────────────────────────────────────
+gEng = "0. Motores y Alertas Webhook"
+enableS1        = input.bool(true,  "Activar Setup 1 (Base de Fractales)", group=gEng)
+enableS3        = input.bool(true,  "Activar Setup 3 (Reversión a la Media SMA 40)", group=gEng)
+allowPreNYOpen  = input.bool(true,  "Entrar en apertura NY (09:30) con estructura Pre-NY", group=gEng)
+allowLongs      = input.bool(true,  "Habilitar Largos (BUY)", group=gEng)
+allowShorts     = input.bool(true,  "Habilitar Cortos (SELL)", group=gEng)
+sendHeartbeat   = input.bool(true,  "Enviar latido 15m (HEARTBEAT_15M) al Mini-Desk", group=gEng)
+
+// ── 1. Parámetros Base y Riesgo ──────────────────────────────────────────────
+gCore = "1. Parámetros TD Master v2.1"
+smaLen         = input.int(40,   "Periodo SMA", minval=5, group=gCore)
+slopeBars      = input.int(1,    "Velas pendiente SMA", minval=1, group=gCore)
+rsiLen         = input.int(14,   "Periodo RSI", minval=2, group=gCore)
+atrLen         = input.int(14,   "Periodo ATR", minval=2, group=gCore)
+fracLeft       = input.int(2,    "Fractal izquierda", minval=1, maxval=5, group=gCore)
+fracRight      = input.int(2,    "Fractal derecha", minval=1, maxval=5, group=gCore)
+minSlPts       = input.float(8.0,  "Stop Loss mínimo (pts)", minval=1.0, step=1.0, group=gCore)
+maxSlPts       = input.float(50.0, "Stop Loss máximo (pts)", minval=5.0, step=1.0, group=gCore)
+slBuffer       = input.float(0.0,  "Buffer SL (pts)", minval=0.0, step=0.1, group=gCore)
+minRrPreNY     = input.float(0.0,  "R:R mínimo hacia Pre-NY (S1)", minval=0.0, step=0.05, group=gCore)
+trailOnlyBES1  = input.bool(false, "Trailing S1 solo >= Breakeven", group=gCore)
+s3EnableDbl    = input.bool(true,  "S3 Gatillo A: Doble Fractal", group=gCore)
+s3ReqDivDbl    = input.bool(true,  "S3 Exigir Div RSI en Doble Fractal", group=gCore)
+s3EnableViol   = input.bool(true,  "S3 Gatillo B: Violación Fractal + Div RSI", group=gCore)
+s3MinRrTarget  = input.float(1.0,  "S3 R:R mínimo hacia SMA 40", minval=0.0, step=0.1, group=gCore)
+s3UsePreNyTP   = input.bool(false, "S3 Cerrar antes en Pre-NY intermedio", group=gCore)
+s3TrailOnlyBE  = input.bool(true,  "S3 Trailing solo >= Breakeven", group=gCore)
+
+// ── 2. Sesiones (America/New_York) ───────────────────────────────────────────
+gSess = "2. Sesiones NY"
+nySession    = input.session("0930-1600", "Sesión operativa NY", group=gSess)
+entrySession = input.session("0930-1230", "Ventana NUEVAS entradas NY", group=gSess)
+preSession   = input.session("1600-0930", "Sesión Pre-NY (H/L)", group=gSess)
+tzName       = input.string("America/New_York", "Zona horaria", group=gSess)
+
+// ── 3. Visualización ─────────────────────────────────────────────────────────
+gVis = "3. Visualización"
+showLabels = input.bool(true, "Mostrar etiquetas de Entrada, Trailing y Salida", group=gVis)
+showHud    = input.bool(true, "Mostrar HUD Mini-Desk", group=gVis)
+hudPosOpt  = input.string("Abajo Derecha", "Posición HUD", options=["Abajo Derecha", "Arriba Derecha", "Abajo Izquierda", "Arriba Izquierda"], group=gVis)
+
+// ── Indicadores Base ─────────────────────────────────────────────────────────
+float smaVal      = ta.sma(close, smaLen)
+bool  smaUp       = not na(smaVal) and not na(smaVal[slopeBars]) and smaVal > smaVal[slopeBars]
+bool  smaDn       = not na(smaVal) and not na(smaVal[slopeBars]) and smaVal < smaVal[slopeBars]
+float rsiVal      = ta.rsi(close, rsiLen)
+float atrVal      = ta.atr(atrLen)
+
+float pivLow      = ta.pivotlow(low, fracLeft, fracRight)
+float pivHigh     = ta.pivothigh(high, fracLeft, fracRight)
+bool  isBullFrac  = not na(pivLow)
+bool  isBearFrac  = not na(pivHigh)
+float bullFracRsi = rsiVal[fracRight]
+float bearFracRsi = rsiVal[fracRight]
+
+bool  inNY            = not na(time(timeframe.period, nySession, tzName))
+bool  inEntryWin      = not na(time(timeframe.period, entrySession, tzName))
+bool  inPreNY         = not na(time(timeframe.period, preSession, tzName))
+bool  wasInNY         = bar_index > 0 ? inNY[1] : false
+bool  wasInPreNY      = bar_index > 0 ? inPreNY[1] : false
+bool  nyEndNext       = not inNY and wasInNY
+bool  preStart        = inPreNY and not wasInPreNY
+int   closeHourET     = hour(time_close, tzName)
+int   closeMinET      = minute(time_close, tzName)
+bool  isLastNYBar     = inNY and (closeHourET > 16 or (closeHourET == 16 and closeMinET == 0))
+bool  isPreNYCloseBar = inPreNY and closeHourET == 9 and closeMinET == 30
+
+// ── Estado Persistente ───────────────────────────────────────────────────────
+var float preNYHigh      = na
+var float preNYLow       = na
+var float lastBullLow    = na
+var bool  lastBullBroken = true
+var float lastBearHigh   = na
+var bool  lastBearBroken = true
+
+var int    preBaseDir  = 0
+var float  preBaseSL   = na
+var int    preS3Dir    = 0
+var float  preS3SL     = na
+var string preS3Kind   = ""
+var bool   pendLong    = false
+var float  pendLongSL  = na
+var bool   pendShort   = false
+var float  pendShortSL = na
+
+var int   belowBullCount  = 0
+var float prevBelowLow    = na
+var float prevBelowRsi    = na
+var float minBelowLow     = na
+var float minBelowRsi     = na
+var bool  hasBullDivBelow = false
+var int   aboveBearCount  = 0
+var float prevAboveHigh   = na
+var float prevAboveRsi    = na
+var float maxAboveHigh    = na
+var float maxAboveRsi     = na
+var bool  hasBearDivAbove = false
+
+// Estado de posición virtual 1:1 con TD Master v2.1
+var int    posDir        = 0      // 0=FLAT, 1=LONG, -1=SHORT
+var int    posNum        = 0      // 1=S1, 3=S3
+var string posSetup      = ""
+var float  posEntryPx    = na
+var float  posInitSL     = na
+var float  posCurSL      = na
+var float  posTP         = na
+var float  posRiskPts    = na
+var int    posEntryBar   = na
+var int    posTrailMoves = 0
+var int    oppFracCount  = 0
+var float  prevOppPrice  = na
+var float  prevOppRsi    = na
+var float  peakOppPrice  = na
+var float  peakOppRsi    = na
+
+// S3 Violación armada para la siguiente vela (Buy/Sell Stop)
+var float  armS3BsLvl = na
+var float  armS3BsSL  = na
+var float  armS3BsTP  = na
+var float  armS3SsLvl = na
+var float  armS3SsSL  = na
+var float  armS3SsTP  = na
+
+var int tradesToday = 0
+
+f_numStr(float v) =>
+    na(v) ? "null" : str.tostring(v, "0.##")
+
+f_phaseStr() =>
+    inNY ? (inEntryWin ? "NY_ENTRY" : "NY_MANAGE") : "PRE_NY"
+
+f_jsonBase(string evType) =>
+    '{"source":"TD_MASTER_V2_1","symbol":"US500","timeframe":"15m","event":"' + evType + '","barTime":' + str.tostring(time) + ',"price":' + f_numStr(close) + ',"sma40":' + f_numStr(smaVal) + ',"smaSlope":"' + (smaUp ? "UP" : smaDn ? "DOWN" : "FLAT") + '","rsi14":' + f_numStr(rsiVal) + ',"atr14":' + f_numStr(atrVal) + ',"preNyHigh":' + f_numStr(preNYHigh) + ',"preNyLow":' + f_numStr(preNYLow) + ',"sessionPhase":"' + f_phaseStr() + '","hasBullDivS3":' + (hasBullDivBelow ? "true" : "false") + ',"hasBearDivS3":' + (hasBearDivAbove ? "true" : "false")
+
+f_nearestLongPreNy(float ePx, float smaPx) =>
+    float res = na
+    if s3UsePreNyTP
+        if not na(preNYLow) and ePx < preNYLow and preNYLow < smaPx
+            res := preNYLow
+        if not na(preNYHigh) and ePx < preNYHigh and preNYHigh < smaPx
+            res := na(res) ? preNYHigh : math.min(res, preNYHigh)
+    res
+
+f_nearestShortPreNy(float ePx, float smaPx) =>
+    float res = na
+    if s3UsePreNyTP
+        if not na(preNYHigh) and smaPx < preNYHigh and preNYHigh < ePx
+            res := preNYHigh
+        if not na(preNYLow) and smaPx < preNYLow and preNYLow < ePx
+            res := na(res) ? preNYLow : math.max(res, preNYLow)
+    res
+
+// ── Lógica Principal al cierre confirmado de cada vela 15m ───────────────────
+if barstate.isconfirmed
+    bool sentEventThisBar = false
+
+    if inNY and not wasInNY
+        tradesToday := 0
+
+    // 1) Evaluar llenado intravela de S3 Violación armada (Buy/Sell Stop) en la vela actual
+    if posDir == 0 and inNY and inEntryWin and not isLastNYBar
+        bool hitBs = not na(armS3BsLvl) and high >= armS3BsLvl
+        bool hitSs = not na(armS3SsLvl) and low  <= armS3SsLvl
+        if hitBs
+            float fillPx = math.max(open, armS3BsLvl)
+            posDir        := 1
+            posNum        := 3
+            posSetup      := "S3_VIOLATION_BS"
+            posEntryPx    := fillPx
+            posInitSL     := armS3BsSL
+            posCurSL      := armS3BsSL
+            posTP         := armS3BsTP
+            posRiskPts    := math.max(fillPx - armS3BsSL, 0.5)
+            posEntryBar   := bar_index
+            posTrailMoves := 0
+            oppFracCount  := 0
+            tradesToday   += 1
+            float effTp = not na(posTP) ? math.min(posTP, smaVal) : smaVal
+            if showLabels
+                label.new(bar_index, low, "▲ LONG · S3 VIOL. BS\nE: " + str.tostring(fillPx, format.mintick) + " | SL: " + str.tostring(posCurSL, format.mintick), style=label.style_label_up, color=#059669, textcolor=color.white, size=size.tiny)
+            alert(f_jsonBase("OPEN_LONG") + ',"setup":"S3_VIOLATION_BS","setupFamily":"S3","direction":"LONG","entryPrice":' + f_numStr(fillPx) + ',"stopLoss":' + f_numStr(posCurSL) + ',"takeProfit":' + f_numStr(effTp) + ',"tpDynamicSma":true,"slPts":' + f_numStr(posRiskPts) + '}', alert.freq_once_per_bar_close)
+            sentEventThisBar := true
+        else if hitSs
+            float fillPx = math.min(open, armS3SsLvl)
+            posDir        := -1
+            posNum        := 3
+            posSetup      := "S3_VIOLATION_SS"
+            posEntryPx    := fillPx
+            posInitSL     := armS3SsSL
+            posCurSL      := armS3SsSL
+            posTP         := armS3SsTP
+            posRiskPts    := math.max(armS3SsSL - fillPx, 0.5)
+            posEntryBar   := bar_index
+            posTrailMoves := 0
+            oppFracCount  := 0
+            tradesToday   += 1
+            float effTp = not na(posTP) ? math.max(posTP, smaVal) : smaVal
+            if showLabels
+                label.new(bar_index, high, "▼ SHORT · S3 VIOL. SS\nE: " + str.tostring(fillPx, format.mintick) + " | SL: " + str.tostring(posCurSL, format.mintick), style=label.style_label_down, color=#dc2626, textcolor=color.white, size=size.tiny)
+            alert(f_jsonBase("OPEN_SHORT") + ',"setup":"S3_VIOLATION_SS","setupFamily":"S3","direction":"SHORT","entryPrice":' + f_numStr(fillPx) + ',"stopLoss":' + f_numStr(posCurSL) + ',"takeProfit":' + f_numStr(effTp) + ',"tpDynamicSma":true,"slPts":' + f_numStr(posRiskPts) + '}', alert.freq_once_per_bar_close)
+            sentEventThisBar := true
+    armS3BsLvl := na
+    armS3BsSL  := na
+    armS3BsTP  := na
+    armS3SsLvl := na
+    armS3SsSL  := na
+    armS3SsTP  := na
+
+    // 2) Evaluar cierre intravela por SL o TP de posición activa
+    if posDir != 0
+        float effTp = posNum == 3 ? (posDir == 1 ? (not na(posTP) ? math.min(posTP, smaVal) : smaVal) : (not na(posTP) ? math.max(posTP, smaVal) : smaVal)) : posTP
+        bool hitSl = posDir == 1 ? (not na(posCurSL) and low <= posCurSL) : (not na(posCurSL) and high >= posCurSL)
+        bool hitTp = posDir == 1 ? (not na(effTp) and high >= effTp) : (not na(effTp) and low <= effTp)
+        if hitSl or hitTp
+            string cReason = hitSl ? (posTrailMoves > 0 ? "TRAILING_STOP" : "STOP_LOSS") : "TAKE_PROFIT"
+            float  exPx    = hitSl ? posCurSL : effTp
+            float  pts     = posDir == 1 ? (exPx - posEntryPx) : (posEntryPx - exPx)
+            float  rVal    = posRiskPts > 0 ? (pts / posRiskPts) : 0.0
+            if showLabels
+                color exCol = hitTp ? #059669 : (posTrailMoves > 0 ? (pts >= 0 ? #0f766e : #d97706) : #b91c1c)
+                label.new(bar_index, exPx, (pts >= 0 ? "✓ " : "✕ ") + cReason + "\n" + (pts >= 0 ? "+" : "") + str.tostring(pts, "#.#") + " pts (" + (pts >= 0 ? "+" : "") + str.tostring(rVal, "#.##") + "R)", style=posDir == 1 ? label.style_label_down : label.style_label_up, color=exCol, textcolor=color.white, size=size.tiny)
+            alert(f_jsonBase("CLOSE_POSITION") + ',"setup":"' + posSetup + '","direction":"' + (posDir == 1 ? "LONG" : "SHORT") + '","closeReason":"' + cReason + '","exitPrice":' + f_numStr(exPx) + ',"pnlPts":' + f_numStr(pts) + ',"rMultiple":' + f_numStr(rVal) + '}', alert.freq_once_per_bar_close)
+            sentEventThisBar := true
+            posDir := 0
+            posNum := 0
+            posSetup := ""
+            posEntryPx := na
+            posInitSL := na
+            posCurSL := na
+            posTP := na
+            posRiskPts := na
+            posEntryBar := na
+            posTrailMoves := 0
+
+    // 3) Actualizar Pre-NY y fractales
+    if preStart or nyEndNext
+        preNYHigh       := high
+        preNYLow        := low
+        preBaseDir      := 0
+        preBaseSL       := na
+        preS3Dir        := 0
+        preS3SL         := na
+        preS3Kind       := ""
+        belowBullCount  := 0
+        prevBelowLow    := na
+        prevBelowRsi    := na
+        minBelowLow     := na
+        minBelowRsi     := na
+        hasBullDivBelow := false
+        aboveBearCount  := 0
+        prevAboveHigh   := na
+        prevAboveRsi    := na
+        maxAboveHigh    := na
+        maxAboveRsi     := na
+        hasBearDivAbove := false
+    else if inPreNY
+        preNYHigh := na(preNYHigh) ? high : math.max(preNYHigh, high)
+        preNYLow  := na(preNYLow)  ? low  : math.min(preNYLow, low)
+
+    if inPreNY
+        if preS3Dir == 1 and low <= preS3SL
+            preS3Dir := 0
+            preS3SL  := na
+            preS3Kind := ""
+        else if preS3Dir == -1 and high >= preS3SL
+            preS3Dir := 0
+            preS3SL  := na
+            preS3Kind := ""
+        if not lastBearBroken and not na(lastBearHigh) and high > lastBearHigh
+            lastBearBroken := true
+            if not na(lastBullLow) and s3EnableViol and hasBullDivBelow
+                preS3Dir  := 1
+                preS3SL   := lastBullLow - slBuffer
+                preS3Kind := "VIOLATION"
+        if not lastBullBroken and not na(lastBullLow) and low < lastBullLow
+            lastBullBroken := true
+            if not na(lastBearHigh) and s3EnableViol and hasBearDivAbove
+                preS3Dir  := -1
+                preS3SL   := lastBearHigh + slBuffer
+                preS3Kind := "VIOLATION"
+        if preBaseDir == 1 and low <= preBaseSL
+            preBaseDir := 0
+            preBaseSL  := na
+        else if preBaseDir == -1 and high >= preBaseSL
+            preBaseDir := 0
+            preBaseSL  := na
+        if isBullFrac and not isBearFrac
+            preBaseDir := 1
+            preBaseSL  := pivLow - slBuffer
+        else if isBearFrac and not isBullFrac
+            preBaseDir := -1
+            preBaseSL  := pivHigh + slBuffer
+        else if isBullFrac and isBearFrac and not na(smaVal)
+            preBaseDir := close >= smaVal ? 1 : -1
+            preBaseSL  := close >= smaVal ? (pivLow - slBuffer) : (pivHigh + slBuffer)
+    else
+        if not lastBearBroken and not na(lastBearHigh) and high > lastBearHigh
+            lastBearBroken := true
+        if not lastBullBroken and not na(lastBullLow) and low < lastBullLow
+            lastBullBroken := true
+
+    if not inEntryWin and not isPreNYCloseBar
+        pendLong    := false
+        pendLongSL  := na
+        pendShort   := false
+        pendShortSL := na
+
+    // 4) Gestión al cierre de posición abierta (Trailing Stop + Div RSI + Cierre NY 16:00)
+    if posDir != 0
+        bool closedAtBar = false
+        if posDir == 1
+            if isBullFrac and not na(posEntryBar) and (bar_index - fracRight) > posEntryBar
+                float newTrail = pivLow - slBuffer
+                bool  beOk     = posNum == 3 ? (not s3TrailOnlyBE or newTrail >= posEntryPx) : (not trailOnlyBES1 or newTrail >= posEntryPx)
+                if (na(posCurSL) or newTrail > posCurSL) and newTrail < close and beOk
+                    float oldSl = posCurSL
+                    posCurSL      := newTrail
+                    posTrailMoves += 1
+                    if showLabels
+                        label.new(bar_index, posCurSL, "TRAIL ▲ " + str.tostring(posCurSL, format.mintick), style=label.style_label_up, color=#b45309, textcolor=color.white, size=size.tiny)
+                    alert(f_jsonBase("UPDATE_SL") + ',"setup":"' + posSetup + '","direction":"LONG","oldStopLoss":' + f_numStr(oldSl) + ',"newStopLoss":' + f_numStr(posCurSL) + ',"trailMoves":' + str.tostring(posTrailMoves) + '}', alert.freq_once_per_bar_close)
+                    sentEventThisBar := true
+            if posNum == 1 and isBearFrac and not na(posEntryBar) and (bar_index - fracRight) >= posEntryBar
+                oppFracCount += 1
+                bool d1 = oppFracCount >= 2 and not na(prevOppPrice) and pivHigh >= prevOppPrice and bearFracRsi < prevOppRsi
+                bool d2 = oppFracCount >= 2 and not na(peakOppPrice) and pivHigh >= peakOppPrice and bearFracRsi < peakOppRsi
+                prevOppPrice := pivHigh
+                prevOppRsi   := bearFracRsi
+                if na(peakOppPrice) or pivHigh >= peakOppPrice
+                    peakOppPrice := pivHigh
+                    peakOppRsi   := bearFracRsi
+                if d1 or d2
+                    float pts  = close - posEntryPx
+                    float rVal = posRiskPts > 0 ? (pts / posRiskPts) : 0.0
+                    if showLabels
+                        label.new(bar_index, high, (pts >= 0 ? "✓ " : "✕ ") + "SALIDA: DIV. RSI\n" + (pts >= 0 ? "+" : "") + str.tostring(pts, "#.#") + " pts", style=label.style_label_down, color=#7e22ce, textcolor=color.white, size=size.tiny)
+                    alert(f_jsonBase("CLOSE_POSITION") + ',"setup":"' + posSetup + '","direction":"LONG","closeReason":"EXIT_DIV_RSI","exitPrice":' + f_numStr(close) + ',"pnlPts":' + f_numStr(pts) + ',"rMultiple":' + f_numStr(rVal) + '}', alert.freq_once_per_bar_close)
+                    sentEventThisBar := true
+                    closedAtBar      := true
+        else
+            if isBearFrac and not na(posEntryBar) and (bar_index - fracRight) > posEntryBar
+                float newTrail = pivHigh + slBuffer
+                bool  beOk     = posNum == 3 ? (not s3TrailOnlyBE or newTrail <= posEntryPx) : (not trailOnlyBES1 or newTrail <= posEntryPx)
+                if (na(posCurSL) or newTrail < posCurSL) and newTrail > close and beOk
+                    float oldSl = posCurSL
+                    posCurSL      := newTrail
+                    posTrailMoves += 1
+                    if showLabels
+                        label.new(bar_index, posCurSL, "TRAIL ▼ " + str.tostring(posCurSL, format.mintick), style=label.style_label_down, color=#b45309, textcolor=color.white, size=size.tiny)
+                    alert(f_jsonBase("UPDATE_SL") + ',"setup":"' + posSetup + '","direction":"SHORT","oldStopLoss":' + f_numStr(oldSl) + ',"newStopLoss":' + f_numStr(posCurSL) + ',"trailMoves":' + str.tostring(posTrailMoves) + '}', alert.freq_once_per_bar_close)
+                    sentEventThisBar := true
+            if posNum == 1 and isBullFrac and not na(posEntryBar) and (bar_index - fracRight) >= posEntryBar
+                oppFracCount += 1
+                bool d1 = oppFracCount >= 2 and not na(prevOppPrice) and pivLow <= prevOppPrice and bullFracRsi > prevOppRsi
+                bool d2 = oppFracCount >= 2 and not na(peakOppPrice) and pivLow <= peakOppPrice and bullFracRsi > peakOppRsi
+                prevOppPrice := pivLow
+                prevOppRsi   := bullFracRsi
+                if na(peakOppPrice) or pivLow <= peakOppPrice
+                    peakOppPrice := pivLow
+                    peakOppRsi   := bullFracRsi
+                if d1 or d2
+                    float pts  = posEntryPx - close
+                    float rVal = posRiskPts > 0 ? (pts / posRiskPts) : 0.0
+                    if showLabels
+                        label.new(bar_index, low, (pts >= 0 ? "✓ " : "✕ ") + "SALIDA: DIV. RSI\n" + (pts >= 0 ? "+" : "") + str.tostring(pts, "#.#") + " pts", style=label.style_label_up, color=#7e22ce, textcolor=color.white, size=size.tiny)
+                    alert(f_jsonBase("CLOSE_POSITION") + ',"setup":"' + posSetup + '","direction":"SHORT","closeReason":"EXIT_DIV_RSI","exitPrice":' + f_numStr(close) + ',"pnlPts":' + f_numStr(pts) + ',"rMultiple":' + f_numStr(rVal) + '}', alert.freq_once_per_bar_close)
+                    sentEventThisBar := true
+                    closedAtBar      := true
+
+        if not closedAtBar and (isLastNYBar or nyEndNext)
+            float pts  = posDir == 1 ? (close - posEntryPx) : (posEntryPx - close)
+            float rVal = posRiskPts > 0 ? (pts / posRiskPts) : 0.0
+            if showLabels
+                label.new(bar_index, close, (pts >= 0 ? "✓ " : "✕ ") + "SALIDA: HORARIO NY (16:00)\n" + (pts >= 0 ? "+" : "") + str.tostring(pts, "#.#") + " pts", style=posDir == 1 ? label.style_label_down : label.style_label_up, color=#0284c7, textcolor=color.white, size=size.tiny)
+            alert(f_jsonBase("CLOSE_POSITION") + ',"setup":"' + posSetup + '","direction":"' + (posDir == 1 ? "LONG" : "SHORT") + '","closeReason":"EXIT_CIERRE_NY","exitPrice":' + f_numStr(close) + ',"pnlPts":' + f_numStr(pts) + ',"rMultiple":' + f_numStr(rVal) + '}', alert.freq_once_per_bar_close)
+            sentEventThisBar := true
+            closedAtBar      := true
+
+        if closedAtBar
+            posDir := 0
+            posNum := 0
+            posSetup := ""
+            posEntryPx := na
+            posInitSL := na
+            posCurSL := na
+            posTP := na
+            posRiskPts := na
+            posEntryBar := na
+            posTrailMoves := 0
+
+    // 5) Conteo S3 y últimos fractales
+    bool bullDivNow = false
+    bool bearDivNow = false
+    if not na(smaVal)
+        if close >= smaVal
+            belowBullCount := 0
+            prevBelowLow := na
+            prevBelowRsi := na
+            minBelowLow := na
+            minBelowRsi := na
+            hasBullDivBelow := false
+            if inPreNY and preS3Dir == 1
+                preS3Dir := 0
+                preS3SL := na
+                preS3Kind := ""
+        if close <= smaVal
+            aboveBearCount := 0
+            prevAboveHigh := na
+            prevAboveRsi := na
+            maxAboveHigh := na
+            maxAboveRsi := na
+            hasBearDivAbove := false
+            if inPreNY and preS3Dir == -1
+                preS3Dir := 0
+                preS3SL := na
+                preS3Kind := ""
+
+        if close < smaVal and isBullFrac
+            belowBullCount += 1
+            bool d1 = belowBullCount >= 2 and not na(prevBelowLow) and pivLow <= prevBelowLow and bullFracRsi > prevBelowRsi
+            bool d2 = belowBullCount >= 2 and not na(minBelowLow)  and pivLow <= minBelowLow  and bullFracRsi > minBelowRsi
+            if d1 or d2
+                bullDivNow := true
+                hasBullDivBelow := true
+            prevBelowLow := pivLow
+            prevBelowRsi := bullFracRsi
+            if na(minBelowLow) or pivLow <= minBelowLow
+                minBelowLow := pivLow
+                minBelowRsi := bullFracRsi
+            if inPreNY and s3EnableDbl and belowBullCount >= 2 and ((not s3ReqDivDbl) or hasBullDivBelow)
+                preS3Dir := 1
+                preS3SL := pivLow - slBuffer
+                preS3Kind := "DBL_FRAC"
+
+        if close > smaVal and isBearFrac
+            aboveBearCount += 1
+            bool d1 = aboveBearCount >= 2 and not na(prevAboveHigh) and pivHigh >= prevAboveHigh and bearFracRsi < prevAboveRsi
+            bool d2 = aboveBearCount >= 2 and not na(maxAboveHigh)  and pivHigh >= maxAboveHigh  and bearFracRsi < maxAboveRsi
+            if d1 or d2
+                bearDivNow := true
+                hasBearDivAbove := true
+            prevAboveHigh := pivHigh
+            prevAboveRsi  := bearFracRsi
+            if na(maxAboveHigh) or pivHigh >= maxAboveHigh
+                maxAboveHigh := pivHigh
+                maxAboveRsi  := bearFracRsi
+            if inPreNY and s3EnableDbl and aboveBearCount >= 2 and ((not s3ReqDivDbl) or hasBearDivAbove)
+                preS3Dir := -1
+                preS3SL := pivHigh + slBuffer
+                preS3Kind := "DBL_FRAC"
+
+    if isBullFrac
+        lastBullLow    := pivLow
+        lastBullBroken := false
+    if isBearFrac
+        lastBearHigh   := pivHigh
+        lastBearBroken := false
+
+    // 6) Evaluación de Nuevas Entradas (Apertura NY 09:30 / S1 / S3)
+    int    newDir   = 0
+    int    newNum   = 0
+    string newSetup = ""
+    float  newSL    = na
+    float  newTP    = na
+    float  newRisk  = na
+
+    if allowPreNYOpen and posDir == 0 and isPreNYCloseBar and not na(smaVal)
+        if enableS1 and preBaseDir != 0
+            int  d   = preBaseDir
+            bool okD = d == 1 ? (allowLongs and close > smaVal and smaUp) : (allowShorts and close < smaVal and smaDn)
+            if okD
+                float slPts = math.abs(close - preBaseSL)
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    bool  hasLvl = d == 1 ? (not na(preNYHigh) and preNYHigh > close) : (not na(preNYLow) and preNYLow < close)
+                    float tpLvl  = d == 1 ? preNYHigh : preNYLow
+                    float rr     = hasLvl ? (math.abs(tpLvl - close) / slPts) : na
+                    if hasLvl and rr < minRrPreNY
+                        if d == 1
+                            pendLong := true
+                            pendLongSL := preBaseSL
+                        else
+                            pendShort := true
+                            pendShortSL := preBaseSL
+                    else
+                        newDir   := d
+                        newNum   := 1
+                        newSetup := hasLvl ? "S1_NY_OPEN_TP" : "S1_NY_OPEN_TRAIL"
+                        newSL    := preBaseSL
+                        newTP    := hasLvl ? tpLvl : na
+                        newRisk  := slPts
+
+        if newDir == 0 and enableS3 and preS3Dir != 0
+            int  d   = preS3Dir
+            bool okD = d == 1 ? (allowLongs and close < smaVal) : (allowShorts and close > smaVal)
+            if okD
+                float slPts = math.abs(close - preS3SL)
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    float pTp = d == 1 ? f_nearestLongPreNy(close, smaVal) : f_nearestShortPreNy(close, smaVal)
+                    float tgt = not na(pTp) ? pTp : smaVal
+                    if (math.abs(tgt - close) / slPts) >= s3MinRrTarget
+                        newDir   := d
+                        newNum   := 3
+                        newSetup := "S3_NY_OPEN_" + preS3Kind
+                        newSL    := preS3SL
+                        newTP    := pTp
+                        newRisk  := slPts
+
+        preBaseDir := 0
+        preBaseSL  := na
+        preS3Dir   := 0
+        preS3SL    := na
+        preS3Kind  := ""
+
+    if newDir == 0 and posDir == 0 and inNY and inEntryWin and not isLastNYBar and not na(smaVal)
+        if pendLong and low <= pendLongSL
+            pendLong := false
+            pendLongSL := na
+        if pendShort and high >= pendShortSL
+            pendShort := false
+            pendShortSL := na
+
+        if enableS1 and allowLongs and pendLong and not na(preNYHigh) and close > preNYHigh and close > smaVal and smaUp
+            float slPts = close - pendLongSL
+            if slPts >= minSlPts and slPts <= maxSlPts
+                newDir := 1
+                newNum := 1
+                newSetup := "S1_BREAKOUT_PRE_NY"
+                newSL := pendLongSL
+                newTP := na
+                newRisk := slPts
+            pendLong := false
+            pendLongSL := na
+
+        if newDir == 0 and enableS1 and allowShorts and pendShort and not na(preNYLow) and close < preNYLow and close < smaVal and smaDn
+            float slPts = pendShortSL - close
+            if slPts >= minSlPts and slPts <= maxSlPts
+                newDir := -1
+                newNum := 1
+                newSetup := "S1_BREAKOUT_PRE_NY"
+                newSL := pendShortSL
+                newTP := na
+                newRisk := slPts
+            pendShort := false
+            pendShortSL := na
+
+        if newDir == 0 and enableS1
+            bool bL = allowLongs  and isBullFrac and close > smaVal and smaUp
+            bool bS = allowShorts and isBearFrac and close < smaVal and smaDn
+            int  d  = bL ? 1 : bS ? -1 : 0
+            if d != 0
+                float candSL = d == 1 ? (pivLow - slBuffer) : (pivHigh + slBuffer)
+                float slPts  = math.abs(close - candSL)
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    bool  hasLvl = d == 1 ? (not na(preNYHigh) and preNYHigh > close) : (not na(preNYLow) and preNYLow < close)
+                    float tpLvl  = d == 1 ? preNYHigh : preNYLow
+                    float rr     = hasLvl ? (math.abs(tpLvl - close) / slPts) : na
+                    if hasLvl and rr < minRrPreNY
+                        if d == 1
+                            pendLong := true
+                            pendLongSL := candSL
+                        else
+                            pendShort := true
+                            pendShortSL := candSL
+                    else
+                        newDir   := d
+                        newNum   := 1
+                        newSetup := hasLvl ? "S1_BASE_TP" : "S1_BASE_TRAIL"
+                        newSL    := candSL
+                        newTP    := hasLvl ? tpLvl : na
+                        newRisk  := slPts
+
+        if newDir == 0 and enableS3 and s3EnableDbl
+            bool sL = allowLongs  and isBullFrac and close < smaVal and belowBullCount >= 2 and ((not s3ReqDivDbl) or hasBullDivBelow)
+            bool sS = allowShorts and isBearFrac and close > smaVal and aboveBearCount >= 2 and ((not s3ReqDivDbl) or hasBearDivAbove)
+            int  d  = sL ? 1 : sS ? -1 : 0
+            if d != 0
+                float candSL = d == 1 ? (pivLow - slBuffer) : (pivHigh + slBuffer)
+                float slPts  = math.abs(close - candSL)
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    float pTp = d == 1 ? f_nearestLongPreNy(close, smaVal) : f_nearestShortPreNy(close, smaVal)
+                    float tgt = not na(pTp) ? pTp : smaVal
+                    if (math.abs(tgt - close) / slPts) >= s3MinRrTarget
+                        newDir   := d
+                        newNum   := 3
+                        newSetup := "S3_DBL_FRAC_DIV"
+                        newSL    := candSL
+                        newTP    := pTp
+                        newRisk  := slPts
+
+        // Armar S3 Violación (Buy/Sell Stop) para la siguiente vela
+        if newDir == 0 and enableS3 and s3EnableViol
+            float bsLvl = (not lastBearBroken and not na(lastBearHigh)) ? lastBearHigh : na
+            float ssLvl = (not lastBullBroken and not na(lastBullLow))  ? lastBullLow  : na
+            if allowLongs and hasBullDivBelow and not na(bsLvl) and not na(lastBullLow) and bsLvl < smaVal
+                float candSL = lastBullLow - slBuffer
+                float slPts  = bsLvl - candSL
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    float pTp = f_nearestLongPreNy(bsLvl, smaVal)
+                    float tgt = not na(pTp) ? pTp : smaVal
+                    if ((tgt - bsLvl) / slPts) >= s3MinRrTarget
+                        armS3BsLvl := bsLvl
+                        armS3BsSL  := candSL
+                        armS3BsTP  := pTp
+            if allowShorts and hasBearDivAbove and not na(ssLvl) and not na(lastBearHigh) and ssLvl > smaVal
+                float candSL = lastBearHigh + slBuffer
+                float slPts  = candSL - ssLvl
+                if slPts >= minSlPts and slPts <= maxSlPts
+                    float pTp = f_nearestShortPreNy(ssLvl, smaVal)
+                    float tgt = not na(pTp) ? pTp : smaVal
+                    if ((ssLvl - tgt) / slPts) >= s3MinRrTarget
+                        armS3SsLvl := ssLvl
+                        armS3SsSL  := candSL
+                        armS3SsTP  := pTp
+
+    // Emitir apertura + guardar posición activa
+    if newDir != 0
+        posDir        := newDir
+        posNum        := newNum
+        posSetup      := newSetup
+        posEntryPx    := close
+        posInitSL     := newSL
+        posCurSL      := newSL
+        posTP         := newTP
+        posRiskPts    := newRisk
+        posEntryBar   := bar_index
+        posTrailMoves := 0
+        oppFracCount  := 0
+        prevOppPrice  := na
+        prevOppRsi    := na
+        peakOppPrice  := na
+        peakOppRsi    := na
+        tradesToday   += 1
+        float effTp = newNum == 3 ? (not na(newTP) ? newTP : smaVal) : newTP
+        if showLabels
+            string tpStr = na(effTp) ? "Runner" : str.tostring(effTp, format.mintick)
+            label.new(bar_index, newDir == 1 ? low : high, (newDir == 1 ? "▲ LONG · " : "▼ SHORT · ") + newSetup + "\nE: " + str.tostring(close, format.mintick) + " | SL: " + str.tostring(newSL, format.mintick) + " | TP: " + tpStr, style=newDir == 1 ? label.style_label_up : label.style_label_down, color=newDir == 1 ? #059669 : #dc2626, textcolor=color.white, size=size.tiny)
+        alert(f_jsonBase(newDir == 1 ? "OPEN_LONG" : "OPEN_SHORT") + ',"setup":"' + newSetup + '","setupFamily":"' + (newNum == 3 ? "S3" : "S1") + '","direction":"' + (newDir == 1 ? "LONG" : "SHORT") + '","entryPrice":' + f_numStr(close) + ',"stopLoss":' + f_numStr(newSL) + ',"takeProfit":' + f_numStr(effTp) + ',"tpDynamicSma":' + (newNum == 3 ? "true" : "false") + ',"slPts":' + f_numStr(newRisk) + '}', alert.freq_once_per_bar_close)
+        sentEventThisBar := true
+
+    // 7) Latido 15m (si no hubo evento de orden en esta vela)
+    if sendHeartbeat and not sentEventThisBar
+        string posState = posDir == 1 ? "LONG" : posDir == -1 ? "SHORT" : "FLAT"
+        alert(f_jsonBase("HEARTBEAT_15M") + ',"positionState":"' + posState + '","activeSetup":"' + posSetup + '","activeSL":' + f_numStr(posCurSL) + ',"activeTP":' + f_numStr(posTP) + ',"tradesToday":' + str.tostring(tradesToday) + '}', alert.freq_once_per_bar_close)
+
+// ── Visuales + HUD ───────────────────────────────────────────────────────────
+bgcolor(inNY ? (inEntryWin ? color.new(#0ea5e9, 93) : color.new(#64748b, 95)) : na, title="Sesión NY")
+plot(smaVal, "SMA 40", color=smaUp ? #10b981 : #ef4444, linewidth=2)
+plot(inNY ? preNYHigh : na, "Pre-NY High", color=color.new(#38bdf8, 20), style=plot.style_linebr, linewidth=1)
+plot(inNY ? preNYLow  : na, "Pre-NY Low",  color=color.new(#38bdf8, 20), style=plot.style_linebr, linewidth=1)
+plot(posDir != 0 ? posCurSL : na, "SL / Trailing", color=#facc15, style=plot.style_steplinebr, linewidth=2)
+float plotTp = posDir != 0 ? (posNum == 3 ? (posDir == 1 ? (not na(posTP) ? math.min(posTP, smaVal) : smaVal) : (not na(posTP) ? math.max(posTP, smaVal) : smaVal)) : posTP) : na
+plot(posDir != 0 ? plotTp : na, "TP Activo", color=#22c55e, style=plot.style_linebr, linewidth=1)
+plotshape(isBullFrac, "Fractal Alcista", shape.triangleup,   location.belowbar, color=#10b981, size=size.tiny, offset=-fracRight)
+plotshape(isBearFrac, "Fractal Bajista", shape.triangledown, location.abovebar, color=#ef4444, size=size.tiny, offset=-fracRight)
+
+string hudPos = hudPosOpt == "Arriba Derecha" ? position.top_right : hudPosOpt == "Abajo Izquierda" ? position.bottom_left : hudPosOpt == "Arriba Izquierda" ? position.top_left : position.bottom_right
+var table hud = table.new(hudPos, 2, 5, bgcolor=color.new(#0b1220, 12), border_color=color.new(#334155, 45), border_width=1)
+if showHud and barstate.islast
+    table.cell(hud, 0, 0, "US500 Mini-Desk LIVE", text_color=#38bdf8, text_size=size.small)
+    table.cell(hud, 1, 0, posDir == 1 ? "LONG ▲" : posDir == -1 ? "SHORT ▼" : f_phaseStr(), text_color=posDir == 1 ? #10b981 : posDir == -1 ? #ef4444 : #f59e0b, text_size=size.small)
+    table.cell(hud, 0, 1, "SMA 40 / RSI", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 1, (smaUp ? "UP ▲" : "DOWN ▼") + " · RSI " + str.tostring(rsiVal, "#.#"), text_color=smaUp ? #10b981 : #ef4444, text_size=size.tiny)
+    table.cell(hud, 0, 2, "Pre-NY H / L", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 2, (na(preNYHigh) ? "-" : str.tostring(preNYHigh, format.mintick)) + " / " + (na(preNYLow) ? "-" : str.tostring(preNYLow, format.mintick)), text_color=#7dd3fc, text_size=size.tiny)
+    table.cell(hud, 0, 3, "Div S3", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 3, hasBearDivAbove ? "DIV ▼ ACTIVA" : hasBullDivBelow ? "DIV ▲ ACTIVA" : "Sin divergencia", text_color=#cbd5e1, text_size=size.tiny)
+    table.cell(hud, 0, 4, "Trades hoy", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 4, str.tostring(tradesToday), text_color=#e2e8f0, text_size=size.tiny)

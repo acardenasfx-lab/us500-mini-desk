@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>US500 Mini-Desk · TD Master v2.1 (S1+S3)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <div class="brand-title">US500 MINI-DESK <span class="badge-ver">TD Master v2.1 · S1+S3</span></div>
+        <div class="brand-sub">Pod especialista monoproducto · US500 15m · Sesión NY 09:30–16:00 ET · Puente MT5 + Head Quant</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="liveBadge" class="status-pill pill-idle">● Esperando señal TV</span>
+      <button id="btnRefresh" class="btn btn-ghost" title="Actualizar estado">↻</button>
+      <button id="btnConfig" class="btn btn-secondary">⚙ Webhook / Pines / Config</button>
+      <div id="authArea" class="auth-area">
+        <button id="btnSignIn" class="btn btn-primary">Entrar con Google</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Cinta de Mercado US500 15m -->
+    <section class="ribbon" id="marketRibbon">
+      <div class="kpi-card">
+        <div class="kpi-label">US500 (15m)</div>
+        <div class="kpi-value mono" id="kpiPrice">—</div>
+        <div class="kpi-sub" id="kpiUpdated">Sin latido aún</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">SMA 40 / Pendiente</div>
+        <div class="kpi-value mono" id="kpiSma">—</div>
+        <div class="kpi-sub" id="kpiSlope">FLAT</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Pre-NY (16:00–09:30 ET)</div>
+        <div class="kpi-value mono sm" id="kpiPreNy">— / —</div>
+        <div class="kpi-sub">High / Low de referencia</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">RSI 14 / Div S3</div>
+        <div class="kpi-value mono" id="kpiRsi">—</div>
+        <div class="kpi-sub" id="kpiDiv">Sin divergencia S3</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Sesión & ATR 14</div>
+        <div class="kpi-value mono sm" id="kpiSession">PRE_NY</div>
+        <div class="kpi-sub" id="kpiAtr">ATR: — · Trades hoy: 0</div>
+      </div>
+      <div class="kpi-card accent-card">
+        <div class="kpi-label">Equity / Net PnL</div>
+        <div class="kpi-value mono" id="kpiEquity">$10,000.00</div>
+        <div class="kpi-sub" id="kpiStats">0 trades · WR — · PF —</div>
+      </div>
+    </section>
+
+    <!-- Navegación de pestañas -->
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="exec">⚡ Ejecución & Señales</button>
+      <button class="tab-btn" data-tab="quant">🧠 Head Quant (Optimizador)</button>
+      <button class="tab-btn" data-tab="mt5">🔌 Puente MT5 <span class="tab-count" id="mt5PendingBadge">0</span></button>
+      <button class="tab-btn" data-tab="journal">📒 Bitácora <span class="tab-count" id="tradesCountBadge">0</span></button>
+    </nav>
+
+    <!-- TAB 1: EJECUCIÓN & POSICIÓN -->
+    <section id="tab-exec" class="tab-panel active">
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Posición Activa · US500</h2>
+            <span id="posBadge" class="status-pill pill-flat">FLAT</span>
+          </div>
+          <div id="activePosBody" class="pos-empty">
+            <p>Sin posición abierta en este momento.</p>
+            <small>TD Master v2.1 busca nuevas entradas únicamente en la ventana <strong>09:30–12:30 ET</strong> (Setup 1 Base/Apertura + Setup 3 Reversión a SMA 40) y cierra todo a las <strong>16:00 ET</strong>.</small>
+          </div>
+          <div class="sim-bar">
+            <div class="sim-label">Pruebas rápidas 1-click (etiquetadas SIM · no contaminan TV Live):</div>
+            <div class="sim-buttons">
+              <button class="btn btn-sm btn-buy" data-sim="S1_LONG">▲ Sim S1 Long</button>
+              <button class="btn btn-sm btn-sell" data-sim="S3_SHORT">▼ Sim S3 Short</button>
+              <button class="btn btn-sm btn-ghost" data-sim="TRAIL_SL">🛡️ Sim Trailing SL</button>
+              <button class="btn btn-sm btn-ghost" data-sim="CLOSE_TP">✓ Sim Cierre TP</button>
+              <button class="btn btn-sm btn-ghost" data-sim="CLOSE_SL">✕ Sim Cierre SL</button>
+              <button class="btn btn-sm btn-danger-ghost" id="btnClearSim">🗑 Limpiar SIM</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Parámetros Campeones · TD Master v2.1</h2>
+            <span class="tag-emerald">Benchmark 11m: PF 1.56</span>
+          </div>
+          <div class="spec-grid">
+            <div class="spec-item"><span>Motores activos</span><strong>S1 (Base + Apertura NY) + S3 (Reversión SMA 40) · S2 OFF</strong></div>
+            <div class="spec-item"><span>Ventana operativa</span><strong>Entradas 09:30–12:30 ET · Gestión hasta 16:00 ET</strong></div>
+            <div class="spec-item"><span>Pre-NY puro</span><strong>16:00–09:30 ET (Asia + Londres)</strong></div>
+            <div class="spec-item"><span>Stop Loss permitido</span><strong>8 a 50 pts · Trailing Stop Fractal</strong></div>
+            <div class="spec-item"><span>Tamaño configurado</span><strong id="specSizing">Lote Fijo: 1.00 lote ($1/pt)</strong></div>
+            <div class="spec-item"><span>Puente MT5</span><strong id="specMt5">Activo · Símbolo US500 · Magic 50021</strong></div>
+          </div>
+          <div class="benchmark-bar">
+            <div><span>Backtest 11m (TV)</span><strong>313 trades</strong></div>
+            <div><span>Win Rate</span><strong>57.83%</strong></div>
+            <div><span>Profit Factor</span><strong>1.559</strong></div>
+            <div><span>Neto</span><strong>+1,156.5 pts</strong></div>
+            <div><span>Max DD</span><strong>2.07%</strong></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel mt-16">
+        <div class="panel-head">
+          <h2>Últimos Webhooks Recibidos (TradingView 15m)</h2>
+          <span class="muted" id="webhookCountLabel">0 eventos</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Hora</th>
+                <th>Origen</th>
+                <th>Evento</th>
+                <th>Precio</th>
+                <th>Setup</th>
+                <th>Detalle</th>
+              </tr>
+            </thead>
+            <tbody id="webhookLogsBody">
+              <tr><td colspan="6" class="empty-cell">Sin webhooks recibidos todavía.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: HEAD QUANT -->
+    <section id="tab-quant" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head wrap">
+          <div>
+            <h2>Agente US500 Head Quant · Observador & Optimizador</h2>
+            <p class="muted-sm">Audita continuamente S1 vs S3, franjas horarias NY, dirección y tamaño de SL para detectar fugas de ventaja sin sobreajustar.</p>
+          </div>
+          <div class="quant-controls">
+            <select id="quantScope" class="select-input">
+              <option value="ALL">Muestra: Todos</option>
+              <option value="TV_LIVE">Solo TV Live</option>
+              <option value="SIM">Solo Simulación</option>
+            </select>
+            <button id="btnRunQuant" class="btn btn-primary">🧠 Ejecutar Análisis Quant</button>
+            <button id="btnQuantTelegram" class="btn btn-secondary">✈ Enviar a Telegram</button>
+          </div>
+        </div>
+
+        <div class="sample-progress-box">
+          <div class="sample-head">
+            <span id="quantSampleLabel">Muestra actual: 0 / 50 trades cerrados</span>
+            <span id="quantSampleStatus" class="status-pill pill-idle">RECOLECTANDO MUESTRA</span>
+          </div>
+          <div class="progress-track">
+            <div id="quantProgressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="quant-kpis" id="quantKpis"></div>
+
+        <div class="grid-2 mt-16">
+          <div>
+            <h3 class="subhead">Hallazgos & Recomendaciones del Head Quant</h3>
+            <div id="quantFindings" class="findings-list"></div>
+          </div>
+          <div>
+            <h3 class="subhead">Briefing Ejecutivo + Narrativa Gemini IA</h3>
+            <pre id="quantBriefing" class="briefing-box">Aún no hay suficientes trades cerrados. Ejecuta una simulación o conecta tu alerta de TradingView.</pre>
+            <div id="quantAiBox" class="ai-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-16">
+          <div>
+            <h3 class="subhead">Desglose por Motor (S1 vs S3) y Dirección</h3>
+            <div class="table-wrap"><table class="data-table" id="tblQuantFamily"></table></div>
+            <div class="table-wrap mt-12"><table class="data-table" id="tblQuantDir"></table></div>
+          </div>
+          <div>
+            <h3 class="subhead">Desglose por Horario NY y Tamaño de Stop Loss</h3>
+            <div class="table-wrap"><table class="data-table" id="tblQuantHour"></table></div>
+            <div class="table-wrap mt-12"><table class="data-table" id="tblQuantSl"></table></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PUENTE MT5 -->
+    <section id="tab-mt5" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head wrap">
+          <div>
+            <h2>Puente de Ejecución MetaTrader 5 (MT5)</h2>
+            <p class="muted-sm">Cola de tickets idempotentes listos para que tu Expert Advisor (EA) en MT5 haga polling cada 1–2 segundos y ejecute en Pepperstone US500.</p>
+          </div>
+          <span class="tag-cyan" id="mt5MagicTag">Magic 50021 · US500</span>
+        </div>
+
+        <div class="endpoint-cards">
+          <div class="endpoint-box">
+            <div class="ep-label">1. Endpoint Polling MT5 EA (GET)</div>
+            <div class="copy-row">
+              <input id="mt5PendingUrl" type="text" readonly class="mono-input" />
+              <button class="btn btn-sm btn-secondary" data-copy="mt5PendingUrl">Copiar</button>
+            </div>
+          </div>
+          <div class="endpoint-box">
+            <div class="ep-label">2. Endpoint Confirmación MT5 EA (POST)</div>
+            <div class="copy-row">
+              <input id="mt5AckUrl" type="text" readonly class="mono-input" />
+              <button class="btn btn-sm btn-secondary" data-copy="mt5AckUrl">Copiar</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap mt-16">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Ticket ID</th>
+                <th>Hora</th>
+                <th>Acción MT5</th>
+                <th>Símbolo</th>
+                <th>Lotes</th>
+                <th>Precio / SL / TP</th>
+                <th>Setup</th>
+                <th>Estado</th>
+                <th>Acción</th>
+              </tr>
+            </thead>
+            <tbody id="mt5QueueBody">
+              <tr><td colspan="9" class="empty-cell">Sin tickets MT5 generados todavía.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: BITÁCORA -->
+    <section id="tab-journal" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head wrap">
+          <div>
+            <h2>Bitácora de Trades · US500 15m</h2>
+            <p class="muted-sm">Historial auditable con MFE, MAE, movimientos de Trailing Stop y motivo exacto de salida.</p>
+          </div>
+          <div class="quant-controls">
+            <select id="journalScope" class="select-input">
+              <option value="ALL">Mostrar: Todos</option>
+              <option value="TV_LIVE">Solo TV Live</option>
+              <option value="SIM">Solo SIM</option>
+            </select>
+            <button id="btnExportCsv" class="btn btn-secondary">⬇ Exportar CSV</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Salida</th>
+                <th>Origen</th>
+                <th>Setup</th>
+                <th>Dir</th>
+                <th>Hora NY</th>
+                <th>Entrada → Salida</th>
+                <th>SL / Lotes</th>
+                <th>PnL (pts / $)</th>
+                <th>R</th>
+                <th>MFE / MAE</th>
+                <th>Motivo Cierre</th>
+              </tr>
+            </thead>
+            <tbody id="tradesBody">
+              <tr><td colspan="11" class="empty-cell">Sin trades cerrados todavía.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL DE CONFIGURACIÓN, WEBHOOK Y SCRIPTS PINE -->
+  <div id="configModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>⚙ Configuración · Webhook TradingView, Pines, Riesgo y Telegram</h2>
+        <button id="btnCloseModal" class="btn btn-ghost">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="config-section">
+          <h3>1. Webhook de TradingView (1 sola alerta en US500 15m)</h3>
+          <p class="muted-sm">Pega esta URL exacta en la alerta del indicador <strong>US500 Mini-Desk · TD Master v2.1 [LIVE WEBHOOK]</strong> con condición <em>"Cualquier llamada a función alert()"</em>.</p>
+          <div class="copy-row">
+            <input id="webhookUrlInput" type="text" readonly class="mono-input" />
+            <button class="btn btn-primary btn-sm" data-copy="webhookUrlInput">Copiar URL</button>
+          </div>
+          <div class="pine-actions mt-12">
+            <button id="btnCopyPineWebhook" class="btn btn-secondary btn-sm">📋 Copiar Pine v6 LIVE WEBHOOK</button>
+            <button id="btnCopyPineBacktest" class="btn btn-secondary btn-sm">📋 Copiar Pine v6 BACKTEST PRO</button>
+            <a href="/api/us500/pinescript/webhook" target="_blank" class="btn btn-ghost btn-sm">Abrir Live .pine</a>
+            <a href="/api/us500/pinescript/backtest" target="_blank" class="btn btn-ghost btn-sm">Abrir Backtest .pine</a>
+          </div>
+        </div>
+
+        <div class="config-section">
+          <h3>2. Gestión de Riesgo, Lotaje y Puente MT5</h3>
+          <div class="form-grid">
+            <label>Capital Inicial (USD)<input id="cfgCapital" type="number" step="100" /></label>
+            <label>Modo de Lotaje
+              <select id="cfgSizingMode">
+                <option value="FIXED_LOT">Lote Fijo (1:1 Backtest)</option>
+                <option value="RISK_PCT">% de Riesgo por Trade</option>
+              </select>
+            </label>
+            <label>Lotes Fijos<input id="cfgFixedLots" type="number" step="0.05" min="0.01" /></label>
+            <label>Riesgo % por Trade<input id="cfgRiskPct" type="number" step="0.1" min="0.1" max="5" /></label>
+            <label>Valor por Punto ($/pt/lote)<input id="cfgPtVal" type="number" step="0.5" min="0.1" /></label>
+            <label>Comisión por Lote ($)<input id="cfgComm" type="number" step="0.05" min="0" /></label>
+            <label>Símbolo MT5<input id="cfgMt5Sym" type="text" /></label>
+            <label>Magic Number MT5<input id="cfgMagic" type="number" step="1" /></label>
+          </div>
+          <label class="checkbox-row mt-8">
+            <input id="cfgMt5Enabled" type="checkbox" />
+            <span>Habilitar cola de tickets MT5 (PENDING_MT5 para alertas TV Live)</span>
+          </label>
+          <div class="mt-12">
+            <button id="btnSaveConfig" class="btn btn-primary btn-sm">Guardar Riesgo & MT5</button>
+          </div>
+        </div>
+
+        <div class="config-section">
+          <h3>3. Telegram & Gemini IA (Head Quant)</h3>
+          <div class="form-grid">
+            <label>Telegram Bot Token<input id="cfgTgToken" type="password" placeholder="123456:ABC..." /></label>
+            <label>Telegram Chat ID<input id="cfgTgChat" type="text" placeholder="Ej. 123456789" /></label>
+            <label>Gemini API Key (Opcional)<input id="cfgGeminiKey" type="password" placeholder="AIza..." /></label>
+            <label>Modelo Gemini
+              <select id="cfgGeminiModel">
+                <option value="gemini-2.5-flash">gemini-2.5-flash (Recomendado)</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+              </select>
+            </label>
+          </div>
+          <div class="pine-actions mt-12">
+            <button id="btnSaveSecrets" class="btn btn-primary btn-sm">Guardar Credenciales</button>
+            <button id="btnTestTg" class="btn btn-secondary btn-sm">✈ Probar Telegram</button>
+            <span id="secretsStatus" class="muted-sm"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/firebase-client.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

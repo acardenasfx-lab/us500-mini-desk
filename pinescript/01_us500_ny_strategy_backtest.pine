@@ -1,0 +1,617 @@
+//@version=6
+// =============================================================================
+// US500 MINI-DESK · ESTRATEGIA SESIÓN NY (15m) — BACKTEST TRADINGVIEW (1:1 PYTHON)
+// -----------------------------------------------------------------------------
+// - Activo objetivo: US500 (PEPPERSTONE:US500 / SPX500 / ES1!) en gráfico de 15m.
+// - Ventana estricta: Solo opera en sesión NY (09:30–16:00 America/New_York)
+//   y cierra automáticamente todas las posiciones al cierre de NY (EOD).
+// - Mapa S/R 1+1 minimalista:
+//     1) Pre-NY H/L (16:00 previo hasta 09:30 NY — Asia + Londres)
+//     2) Última Sesión NY H/L (09:30–16:00 NY anterior)
+// - 4 Entradas simétricas (Largos / Cortos):
+//     1. OPEN_PRE_NY   : Apertura NY inmediata (09:30) si existe setup previo a NY
+//     2. BASE_TREND    : Cierre de 5ta vela formando base del lado correcto de MA40
+//     3. MEAN_REV      : Contra MA40 tras OB/OS + divergencia RSI, en ruptura de fractal contrario
+//     4. BREAKOUT_CONT : Re-entrada por cierre arriba/debajo de H/L previo si estructura + MA40 + pendiente apoyan
+// - Auditoría visual en gráfico:
+//     · Etiquetas de ENTRADA con motivo exacto, convicción, E / SL / TP
+//     · Etiquetas de STOP INICIAL y avances de TRAILING STOP FRACTAL
+//     · Etiquetas de SALIDA con motivo exacto del cierre, precio, puntos y R
+// =============================================================================
+strategy(
+    title="US500 Mini-Desk · Sesión NY 15m (Strategy)",
+    shorttitle="US500 NY 15m Strat",
+    overlay=true,
+    initial_capital=10000,
+    default_qty_type=strategy.fixed,
+    default_qty_value=1,
+    commission_type=strategy.commission.cash_per_order,
+    commission_value=0,
+    slippage=2,
+    pyramiding=0,
+    margin_long=0,
+    margin_short=0,
+    process_orders_on_close=true,
+    max_lines_count=400,
+    max_labels_count=500
+)
+
+// ── 1. Sesión NY y Gestión de Riesgo ─────────────────────────────────────────
+gSess = "1. Sesión NY y Riesgo"
+tz            = input.string("America/New_York", "Zona horaria", group=gSess)
+nySess        = input.session("0930-1600", "Sesión NY (Operativa)", group=gSess)
+lastEntryHhmm = input.int(1530, "Última hora entrada nueva (HHMM NY)", minval=1000, maxval=1545, group=gSess)
+skipNyLunch   = input.bool(false, "Evitar nuevas entradas en NY Lunch (12:00–13:59 NY)", group=gSess, tooltip="Filtro opcional a validar en el Strategy Tester sobre varios meses.")
+riskPct       = input.float(1.0, "Riesgo por trade (% del capital)", minval=0.1, maxval=5.0, step=0.1, group=gSess)
+minRR         = input.float(1.0, "R:R mínimo cuando hay TP fijo (0 = sin filtro)", minval=0.0, maxval=3.0, step=0.1, group=gSess)
+maxTradesDay  = input.int(6, "Máx. trades por sesión NY", minval=1, maxval=20, group=gSess)
+
+// ── 2. Motores de Entrada y Variantes ────────────────────────────────────────
+gMod = "2. Motores de Entrada y Variantes"
+allowOpenPreNy   = input.bool(true, "1) Entrada inmediata 09:30 NY (Setup Pre-NY)", group=gMod)
+allowBaseTrend   = input.bool(true, "2) Entrada por Base Tendencial (5ta vela)", group=gMod)
+allowMeanRev     = input.bool(true, "3) Entrada por Reversión a la Media (Ruptura fractal)", group=gMod)
+allowBreakCont   = input.bool(true, "4) Re-entrada por Continuación (Cierre > H / < L previo)", group=gMod)
+reqSlopeSupport  = input.bool(true, "Pendiente MA40 estricta (no operar contra pendiente en Open/Base)", group=gMod)
+contRunnerOnly   = input.bool(true, "Continuación Runner (Trailing puro sin TP fijo en BREAKOUT_CONT)", group=gMod)
+
+// ── 3. Indicadores Base (MA40 · Fractales · RSI · ATR) ───────────────────────
+gInd = "3. Indicadores (MA40 · Fractales · RSI · ATR)"
+maType        = input.string("SMA", "Tipo Media Móvil", options=["SMA", "EMA"], group=gInd)
+maLen         = input.int(40, "Periodo Media Móvil", minval=5, maxval=200, group=gInd)
+flatSlopeAtr  = input.float(0.04, "Umbral pendiente FLAT (× ATR)", minval=0.0, maxval=0.3, step=0.01, group=gInd)
+atrLen        = input.int(14, "ATR Periodo", minval=2, group=gInd)
+rsiLen        = input.int(14, "RSI Periodo", minval=2, group=gInd)
+rsiOb         = input.float(70.0, "RSI Sobrecompra", minval=55.0, maxval=90.0, group=gInd)
+rsiOs         = input.float(30.0, "RSI Sobreventa", minval=10.0, maxval=45.0, group=gInd)
+divMinHiRsi   = input.float(62.0, "RSI mín. pivote previo DIV▼", minval=50.0, maxval=85.0, group=gInd)
+divMaxLoRsi   = input.float(38.0, "RSI máx. pivote previo DIV▲", minval=15.0, maxval=50.0, group=gInd)
+rsiExtLookbk  = input.int(16, "Ventana velas OB/OS previo", minval=4, maxval=40, group=gInd)
+minTargetAtr  = input.float(0.35, "Distancia mín. nivel TP (× ATR)", minval=0.1, maxval=2.0, step=0.05, group=gInd)
+
+// ── 4. Visualización y Etiquetas de Auditoría ────────────────────────────────
+gVis = "4. Visualización y Etiquetas de Auditoría"
+showLevels      = input.bool(true, "Mostrar niveles 1+1 (Pre-NY H/L y Prev NY H/L)", group=gVis)
+showTrail       = input.bool(true, "Mostrar línea Trailing Stop Fractal activo", group=gVis)
+showAuditLabels = input.bool(true, "Mostrar etiquetas de Entrada, Stop y Salida con motivo", group=gVis)
+showTrailMoves  = input.bool(true, "Mostrar etiquetas cuando avanza el Trailing Stop", group=gVis)
+showHud         = input.bool(true, "Mostrar HUD compacto US500 NY", group=gVis)
+hudPosOpt       = input.string("Abajo Derecha", "Posición del HUD", options=["Abajo Derecha", "Arriba Derecha", "Abajo Izquierda", "Arriba Izquierda"], group=gVis)
+
+// ── Indicadores ──────────────────────────────────────────────────────────────
+float maVal  = maType == "EMA" ? ta.ema(close, maLen) : ta.sma(close, maLen)
+float atrVal = ta.atr(atrLen)
+float rsiVal = ta.rsi(close, rsiLen)
+
+float maDiff     = not na(maVal) and not na(maVal[1]) ? (maVal - maVal[1]) : 0.0
+int   maSlopeDir = na(maVal) or na(atrVal) ? 0 : (math.abs(maDiff) <= flatSlopeAtr * atrVal ? 0 : (maDiff > 0 ? 1 : -1))
+
+// Fractales de Williams (2/2 — confirmados al cierre de la 5ta vela, sin look-ahead)
+float pivLow  = ta.pivotlow(low, 2, 2)
+float pivHigh = ta.pivothigh(high, 2, 2)
+bool  isBullF = not na(pivLow)
+bool  isBearF = not na(pivHigh)
+float pivRsi  = rsiVal[2]
+
+// ── Control Horario NY y Mapa S/R 1+1 (Pre-NY H/L + Prev NY H/L) ─────────────
+int  barHourNy    = hour(time, tz)
+int  barMinNy     = minute(time, tz)
+int  barHhmmNy    = barHourNy * 100 + barMinNy
+int  barDayNy     = dayofmonth(time, tz)
+int  prevBarDayNy = bar_index > 0 ? barDayNy[1] : barDayNy
+bool inNy         = not na(time(timeframe.period, nySess + ":1234567", tz))
+bool wasInNy      = bar_index > 0 ? inNy[1] : false
+bool dayChanged   = barDayNy != prevBarDayNy
+bool nyOpened     = inNy and (not wasInNy or dayChanged)
+bool nyEnded      = (not inNy) and wasInNy
+bool isPreOpen    = (not inNy) and barHhmmNy == 915   // Vela 09:15–09:30 NY (su cierre = apertura exacta 09:30 NY)
+bool isNyEodBar   = inNy and barHhmmNy >= 1545        // Cierre obligatorio EOD a las 16:00 NY
+bool inLunch      = barHhmmNy >= 1200 and barHhmmNy < 1400
+
+var float curNyHi     = na
+var float curNyLo     = na
+var float prevNyHi    = na
+var float prevNyLo    = na
+var float curPreNyHi  = na
+var float curPreNyLo  = na
+var float prevPreNyHi = na
+var float prevPreNyLo = na
+
+var bool brokePrevNyHi = false
+var bool brokePrevNyLo = false
+var bool brokePreNyHi  = false
+var bool brokePreNyLo  = false
+var int  tradesToday   = 0
+
+if nyOpened
+    if not na(curPreNyHi) and not na(curPreNyLo)
+        prevPreNyHi := curPreNyHi
+        prevPreNyLo := curPreNyLo
+    curPreNyHi := na
+    curPreNyLo := na
+    if not na(curNyHi) and not na(curNyLo) and dayChanged
+        prevNyHi := curNyHi
+        prevNyLo := curNyLo
+    curNyHi := high
+    curNyLo := low
+    brokePrevNyHi := false
+    brokePrevNyLo := false
+    brokePreNyHi  := false
+    brokePreNyLo  := false
+    tradesToday   := 0
+else if inNy
+    curNyHi := na(curNyHi) ? high : math.max(curNyHi, high)
+    curNyLo := na(curNyLo) ? low  : math.min(curNyLo, low)
+else
+    if nyEnded and not na(curNyHi) and not na(curNyLo)
+        prevNyHi   := curNyHi
+        prevNyLo   := curNyLo
+        curNyHi    := na
+        curNyLo    := na
+        curPreNyHi := high
+        curPreNyLo := low
+    else
+        curPreNyHi := na(curPreNyHi) ? high : math.max(curPreNyHi, high)
+        curPreNyLo := na(curPreNyLo) ? low  : math.min(curPreNyLo, low)
+
+// Para la orden inmediata al cierre de 09:15 (apertura 09:30 NY), usamos el rango Pre-NY recién cerrado
+float effPreNyHi = isPreOpen ? curPreNyHi : prevPreNyHi
+float effPreNyLo = isPreOpen ? curPreNyLo : prevPreNyLo
+
+// ── Estructura Direccional Williams + Divergencias RSI ───────────────────────
+var float lastBullLow    = na
+var float lastBearHigh   = na
+var bool  bullBaseBroken = true
+var bool  bearBaseBroken = true
+var bool  bullBaseSwept  = true
+var bool  bearBaseSwept  = true
+var int   structDir      = 0     // +1 alcista, -1 bajista
+var int   lastBaseDir    = 0
+
+var float prevHiPx      = na
+var float prevHiRsi     = na
+var bool  activeBearDiv = false
+var float prevLoPx      = na
+var float prevLoRsi     = na
+var bool  activeBullDiv = false
+
+bool bullBrkEvt = false
+bool bearBrkEvt = false
+
+if not na(maVal) and not na(atrVal)
+    // 0) Barrido por mecha o cierre: invalida ese fractal como base intacta para SL
+    if not na(lastBullLow) and low < lastBullLow
+        bullBaseSwept := true
+    if not na(lastBearHigh) and high > lastBearHigh
+        bearBaseSwept := true
+
+    // 1) Rupturas de fractales (definen estructura)
+    if not bearBaseBroken and not na(lastBearHigh) and close > lastBearHigh
+        bullBrkEvt     := true
+        bearBaseBroken := true
+        bearBaseSwept  := true
+        structDir      := 1
+    if not bullBaseBroken and not na(lastBullLow) and close < lastBullLow
+        bearBrkEvt     := true
+        bullBaseBroken := true
+        bullBaseSwept  := true
+        structDir      := -1
+
+    // 2) Limpiar divergencias al regresar a la MA40
+    if close <= maVal
+        activeBearDiv := false
+    if close >= maVal
+        activeBullDiv := false
+
+bool recentOb = ta.highest(rsiVal, rsiExtLookbk) >= rsiOb or nz(prevHiRsi, 0.0) >= rsiOb
+bool recentOs = ta.lowest(rsiVal, rsiExtLookbk) <= rsiOs or nz(prevLoRsi, 100.0) <= rsiOs
+
+if not na(maVal) and not na(atrVal)
+    // 3) Confirmación de nuevos fractales (5ta vela) + divergencias filtradas
+    if isBearF
+        if not na(prevHiPx) and pivHigh >= prevHiPx and pivRsi < prevHiRsi and prevHiRsi >= divMinHiRsi and close > maVal
+            activeBearDiv := true
+        prevHiPx       := pivHigh
+        prevHiRsi      := pivRsi
+        lastBearHigh   := pivHigh
+        bearBaseBroken := false
+        bearBaseSwept  := false
+        lastBaseDir    := -1
+
+    if isBullF
+        if not na(prevLoPx) and pivLow <= prevLoPx and pivRsi > prevLoRsi and prevLoRsi <= divMaxLoRsi and close < maVal
+            activeBullDiv := true
+        prevLoPx       := pivLow
+        prevLoRsi      := pivRsi
+        lastBullLow    := pivLow
+        bullBaseBroken := false
+        bullBaseSwept  := false
+        lastBaseDir    := 1
+
+// ── Helper: Selección de Objetivo 1+1 o MA40 ─────────────────────────────────
+f_pickTarget(int dir, float entryPx, string sType) =>
+    float minAhead = math.max(minTargetAtr * atrVal, 1.0)
+    float bestPx   = na
+    float bestDist = 1e18
+    string bestSrc = "Runner"
+
+    if sType == "MEAN_REV"
+        if dir == 1
+            if not na(prevNyLo) and (prevNyLo - entryPx) >= minAhead and (prevNyLo - entryPx) < bestDist
+                bestDist := prevNyLo - entryPx
+                bestPx   := prevNyLo
+                bestSrc  := "Prev NY L"
+            if not na(effPreNyLo) and (effPreNyLo - entryPx) >= minAhead and (effPreNyLo - entryPx) < bestDist
+                bestDist := effPreNyLo - entryPx
+                bestPx   := effPreNyLo
+                bestSrc  := "Pre-NY L"
+            if not na(maVal) and (maVal - entryPx) >= minAhead and (maVal - entryPx) < bestDist
+                bestDist := maVal - entryPx
+                bestPx   := maVal
+                bestSrc  := "MA40"
+            if na(bestPx)
+                bestPx  := maVal
+                bestSrc := "MA40"
+        else
+            if not na(prevNyHi) and (entryPx - prevNyHi) >= minAhead and (entryPx - prevNyHi) < bestDist
+                bestDist := entryPx - prevNyHi
+                bestPx   := prevNyHi
+                bestSrc  := "Prev NY H"
+            if not na(effPreNyHi) and (entryPx - effPreNyHi) >= minAhead and (entryPx - effPreNyHi) < bestDist
+                bestDist := entryPx - effPreNyHi
+                bestPx   := effPreNyHi
+                bestSrc  := "Pre-NY H"
+            if not na(maVal) and (entryPx - maVal) >= minAhead and (entryPx - maVal) < bestDist
+                bestDist := entryPx - maVal
+                bestPx   := maVal
+                bestSrc  := "MA40"
+            if na(bestPx)
+                bestPx  := maVal
+                bestSrc := "MA40"
+    else if sType == "BREAKOUT_CONT" and contRunnerOnly
+        bestPx  := na
+        bestSrc := "Runner"
+    else
+        if dir == 1
+            if not na(effPreNyHi) and (effPreNyHi - entryPx) >= minAhead and (effPreNyHi - entryPx) < bestDist
+                bestDist := effPreNyHi - entryPx
+                bestPx   := effPreNyHi
+                bestSrc  := "Pre-NY H"
+            if not na(prevNyHi) and (prevNyHi - entryPx) >= minAhead and (prevNyHi - entryPx) < bestDist
+                bestDist := prevNyHi - entryPx
+                bestPx   := prevNyHi
+                bestSrc  := "Prev NY H"
+        else
+            if not na(effPreNyLo) and (entryPx - effPreNyLo) >= minAhead and (entryPx - effPreNyLo) < bestDist
+                bestDist := entryPx - effPreNyLo
+                bestPx   := effPreNyLo
+                bestSrc  := "Pre-NY L"
+            if not na(prevNyLo) and (entryPx - prevNyLo) >= minAhead and (entryPx - prevNyLo) < bestDist
+                bestDist := entryPx - prevNyLo
+                bestPx   := prevNyLo
+                bestSrc  := "Prev NY L"
+    [bestPx, bestSrc]
+
+f_setupReasonEs(string sType) =>
+    sType == "OPEN_PRE_NY" ? "APERTURA NY (Pre-NY)" : sType == "BASE_TREND" ? "BASE 5ta VELA" : sType == "MEAN_REV" ? "REVERSIÓN MEDIA" : sType == "BREAKOUT_CONT" ? "ROMPIMIENTO SESIÓN" : sType
+
+// ── Memoria del Trade Activo + Etiqueta de SALIDA al Cerrarse ────────────────
+var float  activeStop       = na
+var string activeStopSrc    = ""
+var float  activeTp         = na
+var string activeTpSrc      = ""
+var float  activeRiskPts    = na
+var int    activeTrailMoves = 0
+var int    lastShownClosed  = 0
+
+if strategy.closedtrades > lastShownClosed
+    if showAuditLabels
+        for cIdx = lastShownClosed to strategy.closedtrades - 1
+            int    exBar = strategy.closedtrades.exit_bar_index(cIdx)
+            float  exPx  = strategy.closedtrades.exit_price(cIdx)
+            float  enPx  = strategy.closedtrades.entry_price(cIdx)
+            float  sz    = strategy.closedtrades.size(cIdx)
+            string exCmt = strategy.closedtrades.exit_comment(cIdx)
+            bool   wasL  = sz > 0
+            float  pts   = wasL ? (exPx - enPx) : (enPx - exPx)
+            string rTxt  = not na(activeRiskPts) and activeRiskPts > 0 ? (" (" + (pts >= 0 ? "+" : "") + str.tostring(pts / activeRiskPts, "#.##") + "R)") : ""
+            string pTxt  = (pts >= 0 ? "+" : "") + str.tostring(pts, "#.#") + " pts"
+
+            string exReason = "STOP LOSS" + (activeStopSrc != "" ? (" · " + activeStopSrc) : "")
+            color  exCol    = #b91c1c
+            if exCmt == "MEAN_REV_EXIT"
+                exReason := "SEÑAL CONTRARIA (Rev. Media)"
+                exCol    := #7e22ce
+            else if exCmt == "NY_EOD_CLOSE"
+                exReason := "HORARIO NY (Cierre 16:00)"
+                exCol    := #0284c7
+            else if exCmt == "TP_HIT" or (not na(activeTp) and math.abs(exPx - activeTp) <= syminfo.mintick * 5)
+                exReason := "TAKE PROFIT" + (activeTpSrc != "" ? (" · " + activeTpSrc) : "")
+                exCol    := #059669
+            else if activeTrailMoves > 0
+                exReason := "TRAILING STOP (Fractal)"
+                exCol    := pts >= 0 ? #0f766e : #d97706
+
+            string exIcon = pts >= 0 ? "✓ " : "✕ "
+            string exTxt  = exIcon + "SALIDA: " + exReason + "\n" + pTxt + rTxt + " | @ " + str.tostring(exPx, format.mintick)
+            label.new(
+                exBar,
+                exPx,
+                exTxt,
+                style=wasL ? label.style_label_down : label.style_label_up,
+                color=exCol,
+                textcolor=color.white,
+                size=size.tiny
+            )
+    lastShownClosed := strategy.closedtrades
+
+if strategy.position_size == 0
+    activeStop       := na
+    activeStopSrc    := ""
+    activeTp         := na
+    activeTpSrc      := ""
+    activeRiskPts    := na
+    activeTrailMoves := 0
+
+// ── Gestión de Posición Activa (Trailing Stop Fractal + Mean Rev Exit + EOD) ─
+if strategy.position_size > 0
+    if isBearF and recentOb and activeBearDiv and close > maVal
+        strategy.close("LONG", comment="MEAN_REV_EXIT")
+    else
+        if isBullF and not na(lastBullLow) and lastBullLow > nz(activeStop, -1e18) and lastBullLow < close
+            activeStop       := lastBullLow
+            activeTrailMoves += 1
+            if showAuditLabels and showTrailMoves
+                label.new(bar_index, activeStop, "TRAIL ▲ " + str.tostring(activeStop, format.mintick), style=label.style_label_up, color=#b45309, textcolor=color.white, size=size.tiny)
+        if not na(activeStop)
+            strategy.exit("EXIT_L", from_entry="LONG", stop=activeStop, limit=activeTp, comment_profit="TP_HIT", comment_loss="SL_HIT")
+
+if strategy.position_size < 0
+    if isBullF and recentOs and activeBullDiv and close < maVal
+        strategy.close("SHORT", comment="MEAN_REV_EXIT")
+    else
+        if isBearF and not na(lastBearHigh) and lastBearHigh < nz(activeStop, 1e18) and lastBearHigh > close
+            activeStop       := lastBearHigh
+            activeTrailMoves += 1
+            if showAuditLabels and showTrailMoves
+                label.new(bar_index, activeStop, "TRAIL ▼ " + str.tostring(activeStop, format.mintick), style=label.style_label_down, color=#b45309, textcolor=color.white, size=size.tiny)
+        if not na(activeStop)
+            strategy.exit("EXIT_S", from_entry="SHORT", stop=activeStop, limit=activeTp, comment_profit="TP_HIT", comment_loss="SL_HIT")
+
+// Cierre obligatorio al cierre de la sesión NY (EOD) o fuera de horario NY
+if (isNyEodBar or not inNy) and strategy.position_size != 0 and not isPreOpen
+    strategy.close_all(comment="NY_EOD_CLOSE")
+
+// ── Helper puro: Selección de Stop Inicial (Fractal intacto → Mín/Máx Sesión → ATR) ─
+f_pickStop(int dir, float entryPx) =>
+    float  stp = na
+    string src = ""
+    if dir == 1
+        bool hasIntactFractal = not na(lastBullLow) and not bullBaseBroken and not bullBaseSwept and lastBullLow < entryPx - 0.5
+        float sessLo = inNy ? curNyLo : effPreNyLo
+        if hasIntactFractal
+            stp := lastBullLow
+            src := "Fractal"
+        else if not na(sessLo) and sessLo < entryPx - 0.5
+            stp := sessLo
+            src := inNy ? "Mín. NY" : "Mín. Pre-NY"
+        else
+            stp := entryPx - atrVal
+            src := "ATR"
+    else
+        bool hasIntactFractal = not na(lastBearHigh) and not bearBaseBroken and not bearBaseSwept and lastBearHigh > entryPx + 0.5
+        float sessHi = inNy ? curNyHi : effPreNyHi
+        if hasIntactFractal
+            stp := lastBearHigh
+            src := "Fractal"
+        else if not na(sessHi) and sessHi > entryPx + 0.5
+            stp := sessHi
+            src := inNy ? "Máx. NY" : "Máx. Pre-NY"
+        else
+            stp := entryPx + atrVal
+            src := "ATR"
+    [stp, src]
+
+// ── Helper puro (sin mutar globales ni llamar strategy.*): valida stop, TP y R:R ─
+f_evalEntry(int dir, string sType) =>
+    bool slopeOk = not reqSlopeSupport or sType == "MEAN_REV" or sType == "BREAKOUT_CONT" or maSlopeDir != -dir
+    [stp, stpSrc] = f_pickStop(dir, close)
+    float riskPts = math.abs(close - stp)
+    [tpPx, tpSrc] = f_pickTarget(dir, close, sType)
+    bool rrOk = na(tpPx) or minRR <= 0 or (riskPts > 0 and (math.abs(tpPx - close) / riskPts) >= minRR)
+    bool valid = slopeOk and not na(maVal) and not na(atrVal) and riskPts >= 0.5 and rrOk
+    [valid, stp, stpSrc, tpPx, riskPts, tpSrc]
+
+// Señal candidata de esta vela (se ejecuta en el ámbito principal de Pine v6)
+int    sigDir     = 0
+string sigType    = ""
+float  sigStop    = na
+string sigStopSrc = ""
+float  sigTp      = na
+float  sigRisk    = na
+string sigTpSrc   = ""
+
+// ── 1) SETUP OPEN_PRE_NY: al cierre de 09:15 NY entra inmediato en 09:30 NY ──
+if allowOpenPreNy and isPreOpen and strategy.position_size == 0 and not na(maVal) and not na(atrVal)
+    if close > maVal and (structDir == 1 or lastBaseDir == 1)
+        [okL, stL, stSrcL, tpL, rkL, srcL] = f_evalEntry(1, "OPEN_PRE_NY")
+        if okL
+            sigDir     := 1
+            sigType    := "OPEN_PRE_NY"
+            sigStop    := stL
+            sigStopSrc := stSrcL
+            sigTp      := tpL
+            sigRisk    := rkL
+            sigTpSrc   := srcL
+    else if close < maVal and (structDir == -1 or lastBaseDir == -1)
+        [okS, stS, stSrcS, tpS, rkS, srcS] = f_evalEntry(-1, "OPEN_PRE_NY")
+        if okS
+            sigDir     := -1
+            sigType    := "OPEN_PRE_NY"
+            sigStop    := stS
+            sigStopSrc := stSrcS
+            sigTp      := tpS
+            sigRisk    := rkS
+            sigTpSrc   := srcS
+
+// ── 2) SETUPS DENTRO DE SESIÓN NY (09:30–15:30 NY) ───────────────────────────
+bool canTradeNy = inNy and not isNyEodBar and barHhmmNy <= lastEntryHhmm and tradesToday < maxTradesDay and (not skipNyLunch or not inLunch)
+
+if sigDir == 0 and canTradeNy and strategy.position_size == 0 and not na(maVal) and not na(atrVal)
+    // SETUP 3: REVERSIÓN A LA MEDIA (ruptura de fractal contrario tras OB/OS + divergencia)
+    if allowMeanRev
+        if bullBrkEvt and close < maVal and recentOs and activeBullDiv
+            [okMR, stMR, stSrcMR, tpMR, rkMR, sMR] = f_evalEntry(1, "MEAN_REV")
+            if okMR
+                sigDir     := 1
+                sigType    := "MEAN_REV"
+                sigStop    := stMR
+                sigStopSrc := stSrcMR
+                sigTp      := tpMR
+                sigRisk    := rkMR
+                sigTpSrc   := sMR
+        else if bearBrkEvt and close > maVal and recentOb and activeBearDiv
+            [okMRS, stMRS, stSrcMRS, tpMRS, rkMRS, sMRS] = f_evalEntry(-1, "MEAN_REV")
+            if okMRS
+                sigDir     := -1
+                sigType    := "MEAN_REV"
+                sigStop    := stMRS
+                sigStopSrc := stSrcMRS
+                sigTp      := tpMRS
+                sigRisk    := rkMRS
+                sigTpSrc   := sMRS
+
+    // SETUP 4: RE-ENTRADA POR CONTINUACIÓN (cierre arriba de H previo o debajo de L previo + MA40 y pendiente apoyan)
+    if sigDir == 0 and allowBreakCont
+        bool bullLvlBrk = false
+        if not na(prevPreNyHi) and not brokePreNyHi and close > prevPreNyHi
+            brokePreNyHi := true
+            bullLvlBrk   := true
+        if not na(prevNyHi) and not brokePrevNyHi and close > prevNyHi
+            brokePrevNyHi := true
+            bullLvlBrk    := true
+
+        bool bearLvlBrk = false
+        if not na(prevPreNyLo) and not brokePreNyLo and close < prevPreNyLo
+            brokePreNyLo := true
+            bearLvlBrk   := true
+        if not na(prevNyLo) and not brokePrevNyLo and close < prevNyLo
+            brokePrevNyLo := true
+            bearLvlBrk    := true
+
+        if bullLvlBrk and structDir == 1 and close > maVal and maSlopeDir == 1
+            [okCL, stCL, stSrcCL, tpCL, rkCL, sCL] = f_evalEntry(1, "BREAKOUT_CONT")
+            if okCL
+                sigDir     := 1
+                sigType    := "BREAKOUT_CONT"
+                sigStop    := stCL
+                sigStopSrc := stSrcCL
+                sigTp      := tpCL
+                sigRisk    := rkCL
+                sigTpSrc   := sCL
+        else if bearLvlBrk and structDir == -1 and close < maVal and maSlopeDir == -1
+            [okCS, stCS, stSrcCS, tpCS, rkCS, sCS] = f_evalEntry(-1, "BREAKOUT_CONT")
+            if okCS
+                sigDir     := -1
+                sigType    := "BREAKOUT_CONT"
+                sigStop    := stCS
+                sigStopSrc := stSrcCS
+                sigTp      := tpCS
+                sigRisk    := rkCS
+                sigTpSrc   := sCS
+
+    // SETUP 2: BASE TENDENCIAL (cierre 5ta vela formando base del lado correcto de MA40)
+    if sigDir == 0 and allowBaseTrend
+        if isBullF and close > maVal
+            [okBL, stBL, stSrcBL, tpBL, rkBL, sBL] = f_evalEntry(1, "BASE_TREND")
+            if okBL
+                sigDir     := 1
+                sigType    := "BASE_TREND"
+                sigStop    := stBL
+                sigStopSrc := stSrcBL
+                sigTp      := tpBL
+                sigRisk    := rkBL
+                sigTpSrc   := sBL
+        else if isBearF and close < maVal
+            [okBS, stBS, stSrcBS, tpBS, rkBS, sBS] = f_evalEntry(-1, "BASE_TREND")
+            if okBS
+                sigDir     := -1
+                sigType    := "BASE_TREND"
+                sigStop    := stBS
+                sigStopSrc := stSrcBS
+                sigTp      := tpBS
+                sigRisk    := rkBS
+                sigTpSrc   := sBS
+
+// Ejecución final de orden + Etiquetas visuales de ENTRADA y STOP INICIAL
+if sigDir != 0 and strategy.position_size == 0 and not na(sigRisk) and sigRisk >= 0.5
+    float riskUsd = math.max(100.0, strategy.equity) * (riskPct / 100.0)
+    float qty     = math.max(0.01, riskUsd / (sigRisk * syminfo.pointvalue))
+    string idStr  = sigDir == 1 ? "LONG" : "SHORT"
+    strategy.entry(idStr, sigDir == 1 ? strategy.long : strategy.short, qty=qty, comment=sigType)
+    strategy.exit(sigDir == 1 ? "EXIT_L" : "EXIT_S", from_entry=idStr, stop=sigStop, limit=sigTp, comment_profit="TP_HIT", comment_loss="SL_HIT")
+    activeStop       := sigStop
+    activeStopSrc    := sigStopSrc
+    activeTp         := sigTp
+    activeTpSrc      := sigTpSrc
+    activeRiskPts    := sigRisk
+    activeTrailMoves := 0
+    tradesToday      += 1
+
+    if showAuditLabels
+        string convStr   = maSlopeDir == sigDir ? "ALTA" : maSlopeDir == 0 ? "MEDIA" : "BAJA"
+        string reasonEs  = f_setupReasonEs(sigType)
+        string tpDisp    = na(sigTp) ? "Runner (Trail)" : (str.tostring(sigTp, format.mintick) + " (" + sigTpSrc + ")")
+        string entryTxt  = (sigDir == 1 ? "▲ LONG · " : "▼ SHORT · ") + reasonEs + " [" + convStr + "]\nE: " + str.tostring(close, format.mintick) + " | SL: " + str.tostring(sigStop, format.mintick) + " (" + sigStopSrc + ") | TP: " + tpDisp
+        label.new(
+            bar_index,
+            sigDir == 1 ? low : high,
+            entryTxt,
+            style=sigDir == 1 ? label.style_label_up : label.style_label_down,
+            color=sigDir == 1 ? #059669 : #dc2626,
+            textcolor=color.white,
+            size=size.tiny
+        )
+        // Etiqueta discreta del nivel exacto de Stop Loss inicial con su origen
+        label.new(
+            bar_index,
+            sigStop,
+            "SL " + str.tostring(sigStop, format.mintick) + " (" + sigStopSrc + ")",
+            style=label.style_label_left,
+            color=color.new(#f59e0b, 15),
+            textcolor=#0b1220,
+            size=size.tiny
+        )
+
+// ── Visuales Minimalistas ────────────────────────────────────────────────────
+color maCol = maSlopeDir == 1 ? #10b981 : maSlopeDir == -1 ? #ef4444 : #94a3b8
+plot(maVal, "MA40 Referencia", color=maCol, linewidth=2)
+plot(showLevels and inNy ? prevNyHi : na, "Prev NY High", color=color.new(#f59e0b, 20), style=plot.style_linebr, linewidth=1)
+plot(showLevels and inNy ? prevNyLo : na, "Prev NY Low",  color=color.new(#f59e0b, 20), style=plot.style_linebr, linewidth=1)
+plot(showLevels and inNy ? prevPreNyHi : na, "Pre-NY High", color=color.new(#38bdf8, 25), style=plot.style_linebr, linewidth=1)
+plot(showLevels and inNy ? prevPreNyLo : na, "Pre-NY Low",  color=color.new(#38bdf8, 25), style=plot.style_linebr, linewidth=1)
+plot(showTrail and strategy.position_size != 0 ? activeStop : na, "Trailing Stop Fractal", color=#facc15, style=plot.style_steplinebr, linewidth=2)
+
+plotshape(isBullF, "Fractal Alcista", shape.triangleup, location.belowbar, color=#10b981, size=size.tiny, offset=-2)
+plotshape(isBearF, "Fractal Bajista", shape.triangledown, location.abovebar, color=#ef4444, size=size.tiny, offset=-2)
+
+bgcolor(inNy ? color.new(#0ea5e9, 95) : na, title="Sesión NY")
+
+// HUD compacto (posición configurable para no chocar con otros paneles)
+string hudPos = hudPosOpt == "Arriba Derecha" ? position.top_right : hudPosOpt == "Abajo Izquierda" ? position.bottom_left : hudPosOpt == "Arriba Izquierda" ? position.top_left : position.bottom_right
+var table hud = table.new(hudPos, 2, 6, bgcolor=color.new(#0b1220, 12), border_color=color.new(#334155, 45), border_width=1)
+if showHud and barstate.islast
+    string stStr = structDir == 1 ? "ALCISTA ▲" : structDir == -1 ? "BAJISTA ▼" : "NEUTRAL"
+    string slStr = maSlopeDir == 1 ? "UP ▲" : maSlopeDir == -1 ? "DOWN ▼" : "FLAT"
+    table.cell(hud, 0, 0, "US500 Mini-Desk", text_color=#38bdf8, text_size=size.small)
+    table.cell(hud, 1, 0, inNy ? "NY ACTIVA" : "FUERA DE NY", text_color=inNy ? #10b981 : #f59e0b, text_size=size.small)
+    table.cell(hud, 0, 1, "Estructura / MA40", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 1, stStr + " · " + slStr, text_color=structDir == 1 ? #10b981 : structDir == -1 ? #ef4444 : #cbd5e1, text_size=size.tiny)
+    table.cell(hud, 0, 2, "Prev NY H / L", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 2, (na(prevNyHi) ? "-" : str.tostring(prevNyHi, format.mintick)) + " / " + (na(prevNyLo) ? "-" : str.tostring(prevNyLo, format.mintick)), text_color=#fbbf24, text_size=size.tiny)
+    table.cell(hud, 0, 3, "Pre-NY H / L", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 3, (na(prevPreNyHi) ? "-" : str.tostring(prevPreNyHi, format.mintick)) + " / " + (na(prevPreNyLo) ? "-" : str.tostring(prevPreNyLo, format.mintick)), text_color=#7dd3fc, text_size=size.tiny)
+    table.cell(hud, 0, 4, "RSI / Div", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 4, str.tostring(rsiVal, "#.#") + (activeBearDiv ? " · DIV▼" : activeBullDiv ? " · DIV▲" : ""), text_color=#cbd5e1, text_size=size.tiny)
+    table.cell(hud, 0, 5, "Trades hoy", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 5, str.tostring(tradesToday) + " / " + str.tostring(maxTradesDay), text_color=#e2e8f0, text_size=size.tiny)
